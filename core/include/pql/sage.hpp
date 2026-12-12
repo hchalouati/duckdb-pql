@@ -55,6 +55,11 @@ struct SageSpec {
 		int src_node = -1;     // index into nodes: the child
 		int dst_node = -1;     // index into nodes: the parent (the entity)
 		std::string child_key; // the child's key column, to tell two links apart
+		std::string via_table, via_key;
+		std::vector<uint32_t> via;
+		uint32_t Parent(uint32_t entity_row) const {
+			return via.empty() ? entity_row : via[entity_row];
+		}
 	};
 	std::vector<NodeType> nodes;
 	std::vector<EdgeType> edges;
@@ -218,15 +223,15 @@ struct SageChildParams {
 
 // Mean of a neighbourhood visible at `anchor`, written into `out` (length d).
 inline void SageMeanAt(const SagePrefix &pre, size_t e, uint32_t parent_row, size_t visible, float *out, int d) {
-	const uint32_t base = pre.off[e][parent_row];
-	const float *hi = pre.psum[e].data() + (size_t)(base + visible) * (size_t)d;
-	const float *lo = pre.psum[e].data() + (size_t)base * (size_t)d;
 	if (visible == 0) {
 		for (int k = 0; k <= d; k++) {
 			out[k] = 0.0f;
 		}
 		return;
 	}
+	const uint32_t base = pre.off[e][parent_row];
+	const float *hi = pre.psum[e].data() + (size_t)(base + visible) * (size_t)d;
+	const float *lo = pre.psum[e].data() + (size_t)base * (size_t)d;
 	const float inv = 1.0f / float(visible);
 	for (int k = 0; k < d; k++) {
 		out[k] = (hi[k] - lo[k]) * inv;
@@ -417,6 +422,37 @@ inline SageSpec BuildSageSpec(const Database &db, const Frame &entity, const Sta
 			spec.edges.push_back(et);
 		}
 	}
+	for (const Link &up : db.links) {
+		if (ToUpper(up.child_table) != ToUpper(entity.name) || ToUpper(up.parent_table) == ToUpper(entity.name) ||
+		    up.child_key_col < 0) {
+			continue;
+		}
+		std::vector<uint32_t> via;
+		for (size_t l = 0; l < db.links.size(); l++) {
+			const Link &lk = db.links[l];
+			const int ct = db.Find(lk.child_table);
+			if (ct < 0 || ToUpper(lk.parent_table) != ToUpper(up.parent_table) ||
+			    ToUpper(lk.child_table) == ToUpper(entity.name)) {
+				continue;
+			}
+			if (via.empty()) {
+				via = InvertLink(up, entity.nrows);
+			}
+			SageSpec::EdgeType et;
+			et.link = (int)l;
+			if (lk.child_key_col >= 0) {
+				et.child_key = db.tables[(size_t)ct].columns[(size_t)lk.child_key_col].name;
+			}
+			et.via_table = up.parent_table;
+			et.via_key = entity.columns[(size_t)up.child_key_col].name;
+			et.via = via;
+			et.src_node = add_node(ct, &lk);
+			et.dst_node = spec.entity_node;
+			if (spec.NodeDim(et.src_node) > 0) {
+				spec.edges.push_back(std::move(et));
+			}
+		}
+	}
 	return spec;
 }
 
@@ -454,10 +490,11 @@ inline void RebindSageSpec(const Database &db, const Frame &entity, SageSpec &sp
 	}
 	for (auto &et : spec.edges) {
 		const std::string ct = spec.nodes[(size_t)et.src_node].table_name;
+		const std::string owner = et.via_table.empty() ? entity.name : et.via_table;
 		int found = -1;
 		for (size_t l = 0; l < db.links.size(); l++) {
 			const Link &lk = db.links[l];
-			if (ToUpper(lk.child_table) != ToUpper(ct) || ToUpper(lk.parent_table) != ToUpper(entity.name)) {
+			if (ToUpper(lk.child_table) != ToUpper(ct) || ToUpper(lk.parent_table) != ToUpper(owner)) {
 				continue;
 			}
 			const Frame &child = db.At(lk.child_table);
@@ -472,6 +509,9 @@ inline void RebindSageSpec(const Database &db, const Frame &entity, SageSpec &sp
 			throw std::runtime_error("pql: the link from '" + ct + "' used by this model is not available");
 		}
 		et.link = found;
+		if (!et.via_table.empty()) {
+			et.via = ViaRows(db, entity, et.via_table, et.via_key);
+		}
 	}
 }
 
@@ -585,7 +625,8 @@ inline void SageGather(const Database &db, const SageSpec &spec, const SageFeatu
 		for (size_t e = 0; e < spec.edges.size(); e++) {
 			const int d = params.src_dim[e];
 			// src_dim already includes the degree slot, so pass the feature width.
-			SageMeanAt(pre, e, ex.entity_row, vc.At(e, exi), sc.means[e] + (size_t)i * (size_t)std::max(1, d), d - 1);
+			SageMeanAt(pre, e, spec.edges[e].Parent(ex.entity_row), vc.At(e, exi),
+			           sc.means[e] + (size_t)i * (size_t)std::max(1, d), d - 1);
 		}
 	}
 }
@@ -815,7 +856,7 @@ inline void PlanChildSnapshots(const Database &db, const SageSpec &spec, const D
 		std::vector<std::vector<std::pair<uint32_t, uint32_t>>> by_parent(nparents);
 		for (size_t x = 0; x < ds.Count(); x++) {
 			const uint32_t vis = vc.At(e, x);
-			const size_t p = ds.examples[x].entity_row;
+			const size_t p = spec.edges[e].Parent(ds.examples[x].entity_row);
 			if (vis > 0 && p < nparents) {
 				by_parent[p].push_back({vis, (uint32_t)x});
 			}
@@ -1140,9 +1181,11 @@ inline void BuildVisibleCounts(const Database &db, const SageSpec &spec, const D
 	for (size_t e = 0; e < spec.edges.size(); e++) {
 		const Link &lk = db.links[(size_t)spec.edges[e].link];
 		const Frame &child = db.At(lk.child_table);
+		const SageSpec::EdgeType &et = spec.edges[e];
 		vc.n[e].resize(ds.examples.size());
 		for (size_t i = 0; i < ds.examples.size(); i++) {
-			vc.n[e][i] = (uint32_t)Database::VisiblePrefix(lk, child, ds.examples[i].entity_row, ds.examples[i].anchor);
+			const uint32_t p = et.Parent(ds.examples[i].entity_row);
+			vc.n[e][i] = p == UINT32_MAX ? 0u : (uint32_t)Database::VisiblePrefix(lk, child, p, ds.examples[i].anchor);
 		}
 	}
 }
@@ -1284,7 +1327,7 @@ inline void SageBackward2(const Database &db, const SageSpec &spec, const SagePa
 			if (vis == 0) {
 				continue;
 			}
-			const uint32_t b = lk.Begin(ex.entity_row);
+			const uint32_t b = lk.Begin(spec.edges[e].Parent(ex.entity_row));
 			// The message gradient is shared by every child of this entity, so the
 			// 1/n is applied once here rather than once per child.
 			const float inv = 1.0f / float(vis);

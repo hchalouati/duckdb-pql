@@ -459,3 +459,38 @@ SELECT CAST(count(*) > 0 AS INTEGER), count(*) FILTER (WHERE a.prediction IS DIS
 FROM late_p1 a JOIN late_p2 b USING (id);
 ----
 1	0
+
+# SAGE reads a panel row's history through the table it points at, as the dense
+# model does, instead of refusing for want of a direct child.
+statement ok
+TRAIN MODEL wsage PREDICT weeks.label FOR weeks AT ts USING GRAPH (weeks, users, events)
+  OPTIONS (arch = 'sage', epochs = 5, hidden = 16);
+
+statement ok
+TRAIN MODEL wsage2 PREDICT weeks.label FOR weeks AT ts USING GRAPH (weeks, users, events)
+  OPTIONS (arch = 'sage', layers = 2, epochs = 5, hidden = 16);
+
+# a filtered PREDICT loads only the rows it needs and must agree with a full one
+query I
+SELECT count(*) FROM (
+  SELECT id, prediction FROM pql_exec('PREDICT weeks.label FOR weeks WHERE user_id < 40 USING MODEL wsage')
+  EXCEPT
+  SELECT id, prediction FROM pql_exec('PREDICT weeks.label FOR weeks USING MODEL wsage') WHERE id IN (SELECT id FROM weeks WHERE user_id < 40));
+----
+0
+
+query I
+SELECT count(*) FROM (
+  SELECT id, prediction FROM pql_exec('PREDICT weeks.label FOR weeks WHERE user_id < 40 USING MODEL wsage2')
+  EXCEPT
+  SELECT id, prediction FROM pql_exec('PREDICT weeks.label FOR weeks USING MODEL wsage2') WHERE id IN (SELECT id FROM weeks WHERE user_id < 40));
+----
+0
+
+# the history counts: with events read through users, the model separates rows a
+# model without them cannot
+query I
+SELECT CAST(count(DISTINCT round(prediction, 6)) > 1 AS INTEGER)
+FROM pql_exec('PREDICT weeks.label FOR weeks WHERE ts = ''2024-04-05'' USING MODEL wsage');
+----
+1

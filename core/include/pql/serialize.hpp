@@ -4,7 +4,7 @@
 
 namespace pql {
 
-static const uint32_t kArtifactFormat = 1;
+static const uint32_t kArtifactFormat = 2;
 static const char kArtifactMagic[4] = {'P', 'Q', 'L', 'M'};
 
 class ArtifactWriter {
@@ -322,6 +322,8 @@ inline void WriteSage(ArtifactWriter &w, const SageLearner &s) {
 		w.I32(e.src_node);
 		w.I32(e.dst_node);
 		w.Str(e.child_key);
+		w.Str(e.via_table);
+		w.Str(e.via_key);
 	}
 	w.I32(s.spec.entity_node);
 	const SageParams &p = s.params;
@@ -387,6 +389,8 @@ inline std::unique_ptr<Learner> ReadSage(ArtifactReader &r) {
 		e.src_node = r.I32();
 		e.dst_node = r.I32();
 		e.child_key = r.Str();
+		e.via_table = r.Str();
+		e.via_key = r.Str();
 	}
 	s->spec.entity_node = r.I32();
 	SageParams &p = s->params;
