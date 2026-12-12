@@ -517,6 +517,37 @@ inline std::string FilterSql(const FilterNode *f, const TableInfo &t) {
 	return op ? num + op + SqlNumber(f->values[0].number) : std::string();
 }
 
+inline bool EntityKeysComplete(host::Host &h, const TableInfo &et, const Frame &entity,
+                               const std::vector<uint8_t> &selected, const std::vector<const TableInfo *> &to_load,
+                               const std::vector<ForeignKey> &fks, size_t max_keys) {
+	std::set<std::string> key_cols;
+	for (const auto &fk : fks) {
+		if (Same(fk.parent_table, et.name) && FindLoad(to_load, fk.child_table)) {
+			key_cols.insert(ToUpper(fk.parent_column));
+		}
+	}
+	for (const std::string &kc : key_cols) {
+		host::RowFilter f;
+		if (!BuildRowFilter(et, {et.name, kc, kc}, entity, &selected, max_keys, f)) {
+			return false;
+		}
+		const Column &col = entity.columns[(size_t)entity.Find(kc)];
+		const std::set<double> nums(f.numbers.begin(), f.numbers.end());
+		const std::set<std::string> texts(f.texts.begin(), f.texts.end());
+		size_t have = 0;
+		for (size_t r = 0; r < entity.nrows; r++) {
+			if (col.valid[r] && (f.text ? texts.count(col.dict.values[col.code[r]]) > 0 : nums.count(col.num[r]) > 0)) {
+				have++;
+			}
+		}
+		h.CheckInterrupt();
+		if (h.reader().LoadWhere(et, {f.column}, f).nrows != have) {
+			return false;
+		}
+	}
+	return true;
+}
+
 inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vector<const TableInfo *> &to_load,
                            std::map<std::string, std::vector<size_t>> &keep_of, const std::vector<ForeignKey> &fks,
                            const SessionOptions &opt, std::map<std::string, Frame> &frames,
@@ -536,19 +567,6 @@ inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vect
 	if (!entity_is_child) {
 		entity_filter.sql = FilterSql(stmt.filter.get(), *et);
 	}
-	if (!entity_filter.sql.empty()) {
-		std::set<std::string> keys;
-		for (const auto &fk : fks) {
-			if (Same(fk.parent_table, et->name) && FindLoad(to_load, fk.child_table)) {
-				keys.insert(SqlIdent(fk.parent_column));
-			}
-		}
-		const std::string pre = entity_filter.sql;
-		for (const std::string &k : keys) {
-			entity_filter.sql += " OR " + k + " IN (SELECT " + k + " FROM " + SqlIdent(et->schema) + "." +
-			                     SqlIdent(et->name) + " WHERE " + pre + ")";
-		}
-	}
 	h.CheckInterrupt();
 	frames[eup] = entity_filter.sql.empty() ? h.reader().Load(*et, keep_of[eup])
 	                                        : h.reader().LoadWhere(*et, keep_of[eup], entity_filter);
@@ -565,6 +583,11 @@ inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vect
 		}
 	}
 	if (entity_filter.sql.empty() && nsel * 10 > entity.nrows) {
+		return;
+	}
+	if (!entity_filter.sql.empty() && !EntityKeysComplete(h, *et, entity, selected, to_load, fks, opt.pushdown_max_keys)) {
+		frames.erase(eup);
+		filtered.erase(eup);
 		return;
 	}
 	std::map<std::string, PushRule> rule_of;
