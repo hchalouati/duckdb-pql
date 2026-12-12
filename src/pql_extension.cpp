@@ -275,8 +275,11 @@ public:
 					const size_t expect = (size_t)ch->GetValue(0, 0).GetValue<int64_t>();
 					for (auto &col : frame.columns) {
 						col.valid.reserve(expect);
-						col.num.reserve(expect);
-						col.code.reserve(expect);
+						if (col.type == pql::ColType::CATEGORY) {
+							col.code.reserve(expect);
+						} else {
+							col.num.reserve(expect);
+						}
 					}
 				}
 			}
@@ -298,8 +301,11 @@ public:
 				auto &validity = FlatVector::Validity(vec);
 				const size_t base = dst.valid.size();
 				dst.valid.resize(base + n);
-				dst.num.resize(base + n, 0.0);
-				dst.code.resize(base + n, 0u);
+				if (dst.type == pql::ColType::CATEGORY) {
+					dst.code.resize(base + n, 0u);
+				} else {
+					dst.num.resize(base + n, 0.0);
+				}
 				if (dst.type == pql::ColType::CATEGORY) {
 					const string_t *data = FlatVector::GetData<string_t>(vec);
 					for (idx_t r = 0; r < n; r++) {
