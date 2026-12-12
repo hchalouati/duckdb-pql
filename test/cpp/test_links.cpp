@@ -354,9 +354,12 @@ static void CheckLink(const Database &db, const Link &lk, const std::vector<doub
 				CHECK(never == (all_b.n == 0 ? 1.0f : 0.0f), "never-happened flag parent %u: %g with %zu visible", p,
 				      never, all_b.n);
 			}
+			double window_sum[kNumWindows] = {};
+			double window_abs[kNumWindows] = {};
 			for (int w = 0; w < kNumWindows; w++) {
 				const double lo = timed && w < kNumWindows - 1 ? anchor - kWindowDays[w] * DAY : -INFINITY;
 				const Brute bw = BruteWindow(parent_of, r, (int)p, lo, anchor, timed);
+				window_sum[w] = bw.sum;
 				const double n_got = std::round(std::expm1((double)out[k]));
 				CHECK(n_got == double(bw.n), "window %d count parent %u anchor %.0f: got %g want %zu", w, p, anchor,
 				      n_got, bw.n);
@@ -395,6 +398,15 @@ static void CheckLink(const Database &db, const Link &lk, const std::vector<doub
 				    1e-5 * (1.0 + std::fabs(want_mean)) + 2e-7 * bucket_abs / double(bw.nval ? bw.nval : 1);
 				CHECK(std::fabs((double)mean - want_mean) <= tol, "window %d mean parent %u: got %g want %g (n=%zu)", w,
 				      p, mean, want_mean, bw.nval);
+				window_abs[w] = bucket_abs;
+			}
+			for (int w = 0; w < kNumWindows; w++) {
+				const double ws = window_sum[w];
+				const double want = ws < 0 ? -std::log1p(-ws) : std::log1p(ws);
+				const double tol = 1e-5 * (1.0 + std::fabs(want)) + 2e-7 * window_abs[w];
+				const float total = out[k++];
+				CHECK(std::fabs((double)total - want) <= tol, "window %d total parent %u: got %g want %g", w, p, total,
+				      want);
 			}
 			CHECK(k == (size_t)spec.width, "feature width %zu vs %d", k, spec.width);
 		}

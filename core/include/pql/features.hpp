@@ -240,6 +240,11 @@ struct FeatureSpec {
 					out.emplace_back(name + "." + mn + ": mean" + suffix, 1);
 				}
 			}
+			for (int w = 0; w < kNumWindows; w++) {
+				for (const auto &mn : la.mean_names) {
+					out.emplace_back(name + "." + mn + ": total" + std::string(" ") + wname[w], 1);
+				}
+			}
 			if (la.instants) {
 				for (int w = 0; w < kNumWindows; w++) {
 					const std::string suffix = std::string(" ") + wname[w];
@@ -252,9 +257,9 @@ struct FeatureSpec {
 	}
 
 	// Per window: a count, a within-window recency, the spacing of the events, and
-	// one mean per selected child column. Plus one never-happened flag per link.
+	// one mean and one total per selected child column. Plus one never-happened flag per link.
 	int PerLinkWidth(const LinkAgg &la) const {
-		return kNumWindows * (3 + (int)la.mean_cols.size() + (la.instants ? 2 : 0)) + 1;
+		return kNumWindows * (3 + 2 * (int)la.mean_cols.size() + (la.instants ? 2 : 0)) + 1;
 	}
 	void ComputeWidth() {
 		width = (int)self_cols.size();
@@ -545,6 +550,8 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
 		}
 		out[k++] = since < 0 ? 1.0f : 0.0f; // never happened at all
 		float inst[2 * kNumWindows] = {};
+		float totals[kNumWindows * 64] = {};
+		const size_t ntot = (size_t)kNumWindows * la.mean_cols.size();
 		for (int w = 0; w < kNumWindows; w++) {
 			const double lo = anchor - kWindowDays[w] * kMicrosPerDay;
 			size_t start = 0;
@@ -611,7 +618,13 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
 				const double mu = mi < la.mean_mu.size() ? la.mean_mu[mi] : 0.0;
 				const double sd = mi < la.mean_sd.size() ? la.mean_sd[mi] : 1.0;
 				out[k++] = m ? float(((double(sum) / double(m)) - mu) / sd) : 0.0f;
+				const double scaled = double(sum) / (sd > 0.0 ? sd : 1.0);
+				totals[(size_t)w * la.mean_cols.size() + mi] =
+				    float(scaled < 0.0 ? -std::log1p(-scaled) : std::log1p(scaled));
 			}
+		}
+		for (size_t j = 0; j < ntot; j++) {
+			out[k++] = totals[j];
 		}
 		if (la.instants) {
 			for (int j = 0; j < 2 * kNumWindows; j++) {

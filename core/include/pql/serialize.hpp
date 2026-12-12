@@ -4,7 +4,7 @@
 
 namespace pql {
 
-static const uint32_t kArtifactFormat = 3;
+static const uint32_t kArtifactFormat = 4;
 static const char kArtifactMagic[4] = {'P', 'Q', 'L', 'M'};
 
 class ArtifactWriter {
@@ -270,6 +270,9 @@ inline FeatureSpec ReadFeatures(ArtifactReader &r) {
 		la.via_table = r.Str();
 		la.via_key = r.Str();
 		la.mean_cols = r.Ints();
+		if (la.mean_cols.size() > 64) {
+			throw std::runtime_error("pql: the stored model averages more child columns than MEAN_COLS allows");
+		}
 		la.mean_names = r.Strs();
 		la.mean_mu = r.Doubles();
 		la.mean_sd = r.Doubles();

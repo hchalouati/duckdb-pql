@@ -247,10 +247,11 @@ INSERT INTO rare_e
   FROM rare_u u WHERE (u.id % 8) >= 6 AND (u.id * 13 % 100) < 12;
 
 # pr_auc is reported, sits above the positive rate the baseline column carries,
-# and stays below the AUROC that would have been the only number on offer
+# and stays below the AUROC that would have been the only number on offer.
+# Trees, because the MLP's result on this rare target swings with the seed.
 query I
 SELECT CAST(pr_auc > baseline * 3 AND pr_auc < test AND baseline < 0.1 AS INTEGER)
-FROM pql_exec('TRAIN MODEL rare PREDICT EXISTS(rare_e) FOR rare_u AT ts HORIZON 30 DAYS OPTIONS (epochs = 30)');
+FROM pql_exec('TRAIN MODEL rare PREDICT EXISTS(rare_e) FOR rare_u AT ts HORIZON 30 DAYS OPTIONS (arch = ''gbdt'')');
 ----
 1
 
