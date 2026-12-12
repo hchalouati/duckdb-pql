@@ -16,6 +16,7 @@ struct SessionOptions {
 	bool push_entity_filter = true;
 	size_t pushdown_max_keys = 100000;
 	size_t train_chunk_rows = 2000000;
+	size_t train_unindexed_chunk_rows = 5000000;
 };
 
 namespace session {
@@ -968,6 +969,9 @@ public:
 					for (ColType ty : t.types) {
 						timed = timed || ty == ColType::TIMESTAMP;
 					}
+					if (h_.catalog().KeyedReadCost(t, keys_[kv.first].second) == host::KeyedRead::UNSUPPORTED) {
+						return false;
+					}
 				}
 			}
 			if (!timed) {
@@ -1061,13 +1065,19 @@ private:
 		const std::string eup = ToUpper(stmt_.entity_table);
 		Frame &entity = base_.tables[(size_t)base_.Find(stmt_.entity_table)];
 		const size_t n = entity.nrows;
+		bool cheap = true;
+		for (const auto &kv : infos_) {
+			cheap = cheap && h_.catalog().KeyedReadCost(kv.second, keys_[kv.first].second) == host::KeyedRead::INDEXED;
+		}
+		const size_t slice_rows = std::max<size_t>(1, cheap ? opt_.train_chunk_rows : opt_.train_unindexed_chunk_rows);
+		const size_t max_keys = cheap ? opt_.pushdown_max_keys : std::max<size_t>(1, n);
 		uint64_t most = 0;
 		for (const auto &kv : rows_) {
 			most = std::max(most, kv.second);
 		}
-		size_t parts = (size_t)((most + opt_.train_chunk_rows - 1) / opt_.train_chunk_rows);
+		size_t parts = (size_t)((most + slice_rows - 1) / slice_rows);
 		if (parts > 1) {
-			parts = std::max(parts, (n + opt_.pushdown_max_keys - 1) / std::max<size_t>(1, opt_.pushdown_max_keys));
+			parts = std::max(parts, (n + max_keys - 1) / std::max<size_t>(1, max_keys));
 		}
 		parts = std::max<size_t>(1, std::min(parts, std::max<size_t>(1, n)));
 		Dataset out;
@@ -1079,8 +1089,8 @@ private:
 			for (const auto &kv : infos_) {
 				host::RowFilter f;
 				const auto &key = keys_[kv.first];
-				if (parts > 1 && BuildRowFilter(kv.second, {stmt_.entity_table, key.first, key.second}, entity, &mask,
-				                                opt_.pushdown_max_keys, f)) {
+				if (parts > 1 &&
+				    BuildRowFilter(kv.second, {stmt_.entity_table, key.first, key.second}, entity, &mask, max_keys, f)) {
 					filters[kv.first] = f;
 				}
 			}

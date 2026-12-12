@@ -26,11 +26,18 @@ struct FkInfo {
 	std::vector<std::string> parent_columns;
 };
 
+enum class KeyedRead : uint8_t { INDEXED, FULL_SCAN, UNSUPPORTED };
+
 struct Catalog {
 	virtual ~Catalog() = default;
 	virtual std::vector<TableInfo> Tables() = 0;
 	virtual std::vector<FkInfo> ForeignKeys() = 0;
 	virtual std::vector<std::string> SearchPath() = 0;
+	virtual KeyedRead KeyedReadCost(const TableInfo &table, const std::string &column) {
+		(void)table;
+		(void)column;
+		return KeyedRead::INDEXED;
+	}
 };
 
 struct RowFilter {
