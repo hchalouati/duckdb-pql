@@ -212,26 +212,26 @@ public:
 
 	pql::Frame LoadWhere(const pql::host::TableInfo &table, const std::vector<size_t> &keep,
 	                     const pql::host::RowFilter &filter) override {
-		const std::string col = QuoteIdent(table.columns[filter.column]);
-		std::string list;
-		if (filter.text) {
-			for (const auto &t : filter.texts) {
-				list += (list.empty() ? "" : ", ") + KeywordHelper::WriteQuoted(t, '\'');
-			}
-		} else {
-			for (double v : filter.numbers) {
-				std::ostringstream os;
-				if (v == std::floor(v) && std::fabs(v) < 9.0e18) {
-					os << (int64_t)v;
-				} else {
-					os.precision(17);
-					os << v;
+		std::string where;
+		if (filter.by_keys) {
+			const std::string col = QuoteIdent(table.columns[filter.column]);
+			std::string list;
+			if (filter.text) {
+				for (const auto &t : filter.texts) {
+					list += (list.empty() ? "" : ", ") + KeywordHelper::WriteQuoted(t, '\'');
 				}
-				list += (list.empty() ? "" : ", ") + os.str();
+			} else {
+				for (double v : filter.numbers) {
+					list += (list.empty() ? "" : ", ") + pql::session::SqlNumber(v);
+				}
 			}
+			const std::string lhs = filter.text ? "CAST(" + col + " AS VARCHAR)" : col;
+			where = list.empty() ? "false" : lhs + " IN (" + list + ")";
 		}
-		const std::string lhs = filter.text ? "CAST(" + col + " AS VARCHAR)" : col;
-		return Read(table, keep, list.empty() ? " WHERE false" : " WHERE " + lhs + " IN (" + list + ")", false);
+		if (!filter.sql.empty()) {
+			where = where.empty() ? "(" + filter.sql + ")" : where + " AND (" + filter.sql + ")";
+		}
+		return Read(table, keep, where.empty() ? std::string() : " WHERE " + where, false);
 	}
 
 	pql::Frame Read(const pql::host::TableInfo &table, const std::vector<size_t> &keep, const std::string &where,

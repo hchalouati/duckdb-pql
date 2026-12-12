@@ -2,7 +2,10 @@
 
 #include "pql/host.hpp"
 
+#include <cmath>
+#include <iomanip>
 #include <map>
+#include <sstream>
 #include <set>
 
 namespace pql {
@@ -396,6 +399,7 @@ inline bool BuildRowFilter(const TableInfo &dst, const PushRule &rule, const Fra
 	if (dst_text != (col.type == ColType::CATEGORY)) {
 		return false;
 	}
+	out.by_keys = true;
 	out.column = (size_t)dc;
 	out.text = dst_text;
 	std::set<double> nums;
@@ -418,6 +422,110 @@ inline bool BuildRowFilter(const TableInfo &dst, const PushRule &rule, const Fra
 	return true;
 }
 
+inline std::string SqlIdent(const std::string &name) {
+	std::string q = "\"";
+	for (char c : name) {
+		q += c == '"' ? std::string("\"\"") : std::string(1, c);
+	}
+	return q + "\"";
+}
+
+inline std::string SqlNumber(double v) {
+	std::ostringstream os;
+	if (v == std::floor(v) && std::fabs(v) < 9.0e18) {
+		os << (int64_t)v;
+	} else {
+		os << std::setprecision(17) << v;
+	}
+	return os.str();
+}
+
+inline std::string SqlText(const std::string &v) {
+	std::string q = "'";
+	for (char c : v) {
+		q += c == '\'' ? std::string("''") : std::string(1, c);
+	}
+	return q + "'";
+}
+
+inline std::string FilterSql(const FilterNode *f, const TableInfo &t) {
+	if (!f) {
+		return std::string();
+	}
+	if (f->kind == FilterNode::Kind::AND || f->kind == FilterNode::Kind::OR) {
+		std::vector<std::string> parts;
+		for (const auto &c : f->children) {
+			std::string p = FilterSql(c.get(), t);
+			if (p.empty() && f->kind == FilterNode::Kind::OR) {
+				return std::string();
+			}
+			if (!p.empty()) {
+				parts.push_back("(" + p + ")");
+			}
+		}
+		std::string out;
+		for (const auto &p : parts) {
+			out += (out.empty() ? "" : f->kind == FilterNode::Kind::AND ? " AND " : " OR ") + p;
+		}
+		return out;
+	}
+	if (f->kind != FilterNode::Kind::CMP || f->prediction || f->rhs_is_ref) {
+		return std::string();
+	}
+	int ci = -1;
+	for (size_t c = 0; c < t.columns.size(); c++) {
+		if (Same(t.columns[c], f->ref.name)) {
+			ci = (int)c;
+			break;
+		}
+	}
+	if (ci < 0) {
+		return std::string();
+	}
+	const ColType ty = t.types[(size_t)ci];
+	const std::string col = SqlIdent(t.columns[(size_t)ci]);
+	if (f->op == CmpOp::IS_NULL) {
+		return col + " IS NULL";
+	}
+	if (f->op == CmpOp::IS_NOT_NULL) {
+		return col + " IS NOT NULL";
+	}
+	if (ty == ColType::CATEGORY) {
+		if (f->op != CmpOp::EQ && f->op != CmpOp::IN) {
+			return std::string();
+		}
+		std::string list;
+		for (const auto &lit : f->values) {
+			if (lit.kind != Literal::Kind::STRING) {
+				continue;
+			}
+			list += (list.empty() ? "" : ", ") + SqlText(lit.text);
+		}
+		return list.empty() ? std::string("FALSE") : "CAST(" + col + " AS VARCHAR) IN (" + list + ")";
+	}
+	if (ty != ColType::INT64 && ty != ColType::DOUBLE) {
+		return std::string();
+	}
+	const std::string num = "CAST(" + col + " AS DOUBLE PRECISION)";
+	if (f->op == CmpOp::IN || f->op == CmpOp::EQ) {
+		std::string list;
+		for (const auto &lit : f->values) {
+			if (lit.kind != Literal::Kind::NUMBER || !std::isfinite(lit.number)) {
+				continue;
+			}
+			list += (list.empty() ? "" : ", ") + SqlNumber(lit.number);
+		}
+		return list.empty() ? std::string("FALSE") : num + " IN (" + list + ")";
+	}
+	if (f->values.empty() || f->values[0].kind != Literal::Kind::NUMBER || !std::isfinite(f->values[0].number)) {
+		return std::string();
+	}
+	const char *op = f->op == CmpOp::LT ? " < " : f->op == CmpOp::LE ? " <= " : f->op == CmpOp::GT ? " > "
+	                 : f->op == CmpOp::GE                           ? " >= "
+	                                                                : nullptr;
+	return op ? num + op + SqlNumber(f->values[0].number) : std::string();
+}
+
 inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vector<const TableInfo *> &to_load,
                            std::map<std::string, std::vector<size_t>> &keep_of, const std::vector<ForeignKey> &fks,
                            const SessionOptions &opt, std::map<std::string, Frame> &frames) {
@@ -426,8 +534,19 @@ inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vect
 		return;
 	}
 	const std::string eup = ToUpper(et->name);
+	bool entity_is_child = false;
+	for (const auto &fk : fks) {
+		if (Same(fk.child_table, et->name) && FindLoad(to_load, fk.parent_table)) {
+			entity_is_child = true;
+		}
+	}
+	host::RowFilter entity_filter;
+	if (!entity_is_child) {
+		entity_filter.sql = FilterSql(stmt.filter.get(), *et);
+	}
 	h.CheckInterrupt();
-	frames[eup] = h.reader().Load(*et, keep_of[eup]);
+	frames[eup] = entity_filter.sql.empty() ? h.reader().Load(*et, keep_of[eup])
+	                                        : h.reader().LoadWhere(*et, keep_of[eup], entity_filter);
 	const Frame &entity = frames[eup];
 	std::vector<uint8_t> selected(entity.nrows, 0);
 	size_t nsel = 0;
@@ -437,7 +556,7 @@ inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vect
 			nsel++;
 		}
 	}
-	if (nsel * 10 > entity.nrows) {
+	if (entity_filter.sql.empty() && nsel * 10 > entity.nrows) {
 		return;
 	}
 	std::map<std::string, PushRule> rule_of;

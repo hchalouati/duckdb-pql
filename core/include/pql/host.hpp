@@ -33,10 +33,12 @@ struct Catalog {
 };
 
 struct RowFilter {
+	bool by_keys = false;
 	size_t column = 0;
 	bool text = false;
 	std::vector<double> numbers;
 	std::vector<std::string> texts;
+	std::string sql;
 };
 
 struct Reader {
