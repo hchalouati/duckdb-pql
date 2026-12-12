@@ -125,6 +125,7 @@ struct Link {
 	// parent. Everything downstream reads this instead of a column.
 	std::vector<double> ctime;
 	std::string time_source; // for reporting: "" when the child is self-dated
+	std::string clock_table;
 	double Time(uint32_t child_row) const {
 		return ctime[child_row];
 	}
@@ -431,6 +432,7 @@ struct Database {
 					if (hit * 2 >= child.nrows) {
 						lk.dated = true;
 						lk.time_source = fk2.parent_table + "." + gp.columns[(size_t)gt].name;
+						lk.clock_table = fk2.parent_table;
 						break;
 					}
 					lk.ctime.clear();

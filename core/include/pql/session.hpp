@@ -372,17 +372,6 @@ inline std::vector<PushRule> PrimaryRules(const Statement &stmt, const std::stri
 	return rules;
 }
 
-inline std::vector<PushRule> ClockRules(const std::string &table, const std::vector<const TableInfo *> &to_load,
-                                        const std::vector<ForeignKey> &fks) {
-	std::vector<PushRule> rules;
-	for (const auto &fk : fks) {
-		if (Same(fk.parent_table, table) && !Same(fk.child_table, table) && FindLoad(to_load, fk.child_table)) {
-			rules.push_back({fk.child_table, fk.child_column, fk.parent_column});
-		}
-	}
-	return rules;
-}
-
 inline bool BuildRowFilter(const TableInfo &dst, const PushRule &rule, const Frame &src,
                            const std::vector<uint8_t> *src_rows, size_t max_keys, host::RowFilter &out) {
 	int dc = -1;
@@ -547,9 +536,25 @@ inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vect
 	if (!entity_is_child) {
 		entity_filter.sql = FilterSql(stmt.filter.get(), *et);
 	}
+	if (!entity_filter.sql.empty()) {
+		std::set<std::string> keys;
+		for (const auto &fk : fks) {
+			if (Same(fk.parent_table, et->name) && FindLoad(to_load, fk.child_table)) {
+				keys.insert(SqlIdent(fk.parent_column));
+			}
+		}
+		const std::string pre = entity_filter.sql;
+		for (const std::string &k : keys) {
+			entity_filter.sql += " OR " + k + " IN (SELECT " + k + " FROM " + SqlIdent(et->schema) + "." +
+			                     SqlIdent(et->name) + " WHERE " + pre + ")";
+		}
+	}
 	h.CheckInterrupt();
 	frames[eup] = entity_filter.sql.empty() ? h.reader().Load(*et, keep_of[eup])
 	                                        : h.reader().LoadWhere(*et, keep_of[eup], entity_filter);
+	if (!entity_filter.sql.empty()) {
+		filtered.insert(eup);
+	}
 	const Frame &entity = frames[eup];
 	std::vector<uint8_t> selected(entity.nrows, 0);
 	size_t nsel = 0;
@@ -568,10 +573,6 @@ inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vect
 			continue;
 		}
 		std::vector<PushRule> rules = PrimaryRules(stmt, t->name, to_load, fks);
-		const bool special = Same(t->name, stmt.target.target_table);
-		if (rules.empty() && !special) {
-			rules = ClockRules(t->name, to_load, fks);
-		}
 		if (rules.size() == 1) {
 			rule_of[ToUpper(t->name)] = rules[0];
 		}
@@ -602,6 +603,16 @@ inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vect
 			progress = true;
 		}
 	}
+}
+
+inline bool ClockedThroughFiltered(const Database &db, const std::set<std::string> &filtered) {
+	for (const Link &lk : db.links) {
+		if (!lk.clock_table.empty() &&
+		    (filtered.count(ToUpper(lk.child_table)) || filtered.count(ToUpper(lk.clock_table)))) {
+			return true;
+		}
+	}
+	return false;
 }
 
 inline bool FillFullTimeMax(host::Host &h, Database &db, const std::vector<const TableInfo *> &to_load,
@@ -811,7 +822,9 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 		}
 	}
 	db.BuildLinks(stmt.graph_tables);
-	if (!filtered.empty() && stmt.kind != StmtKind::PREDICT && !FillFullTimeMax(h, db, to_load, filtered, model->spec_stmt.target.target_table)) {
+	if (!filtered.empty() && (ClockedThroughFiltered(db, filtered) ||
+	                          (stmt.kind != StmtKind::PREDICT &&
+	                           !FillFullTimeMax(h, db, to_load, filtered, model->spec_stmt.target.target_table)))) {
 		SessionOptions full = opt;
 		full.push_entity_filter = false;
 		if (loaded) {
