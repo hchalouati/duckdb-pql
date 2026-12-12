@@ -234,8 +234,13 @@ public:
 		return Read(table, keep, where.empty() ? std::string() : " WHERE " + where, false);
 	}
 
+	void Scan(const pql::host::TableInfo &table, const std::vector<size_t> &keep,
+	          const std::function<void(pql::Frame &)> &batch) override {
+		Read(table, keep, "", false, &batch);
+	}
+
 	pql::Frame Read(const pql::host::TableInfo &table, const std::vector<size_t> &keep, const std::string &where,
-	                bool presize) {
+	                bool presize, const std::function<void(pql::Frame &)> *batch = nullptr) {
 		pql::Frame frame;
 		frame.name = table.name;
 		frame.columns.resize(keep.size());
@@ -284,7 +289,8 @@ public:
 				}
 			}
 		}
-		auto result = Con().Query("SELECT " + select + " FROM " + qualified + where);
+		const std::string sql = "SELECT " + select + " FROM " + qualified + where;
+		auto result = batch ? unique_ptr<QueryResult>(Con().SendQuery(sql)) : unique_ptr<QueryResult>(Con().Query(sql));
 		if (result->HasError()) {
 			throw InvalidInputException("pql: cannot read table '%s': %s", table.name, result->GetError());
 		}
@@ -333,8 +339,28 @@ public:
 				}
 			}
 			frame.nrows += n;
+			if (batch && frame.nrows >= kScanBatchRows) {
+				(*batch)(frame);
+				frame = EmptyLike(frame);
+			}
+		}
+		if (batch && frame.nrows > 0) {
+			(*batch)(frame);
 		}
 		return frame;
+	}
+
+	static constexpr size_t kScanBatchRows = 1 << 16;
+
+	static pql::Frame EmptyLike(const pql::Frame &f) {
+		pql::Frame e;
+		e.name = f.name;
+		e.columns.resize(f.columns.size());
+		for (size_t c = 0; c < f.columns.size(); c++) {
+			e.columns[c].name = f.columns[c].name;
+			e.columns[c].type = f.columns[c].type;
+		}
+		return e;
 	}
 
 	bool ExistsForTrain(const std::string &name) override {
