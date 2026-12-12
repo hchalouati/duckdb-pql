@@ -1019,15 +1019,7 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 	if (forecast && target_link >= 0) {
 		const Link &tl = db.links[(size_t)target_link];
 		if (tl.dated) {
-			const Frame &tf = db.At(stmt.target.target_table);
-			double m = -std::numeric_limits<double>::infinity();
-			for (size_t r = 0; r < tf.nrows; r++) {
-				const double t = tl.Time((uint32_t)r);
-				if (std::isfinite(t) && t > m) {
-					m = t;
-				}
-			}
-			child_tmax = m;
+			child_tmax = db.TimeMax(tl, db.At(stmt.target.target_table));
 		}
 	}
 	// EVERY: derive the anchor grid from the data. Start one horizon in (so the

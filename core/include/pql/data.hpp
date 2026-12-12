@@ -3,6 +3,8 @@
 // Part of PQL; include "pql/pql.hpp", which brings in every part in order.
 #pragma once
 
+#include <map>
+
 #include "pql/lang.hpp"
 
 namespace pql {
@@ -224,6 +226,22 @@ struct Database {
 	std::vector<Frame> tables;
 	std::vector<ForeignKey> fks;
 	std::vector<Link> links;
+	std::map<std::string, double> full_time_max;
+
+	double TimeMax(const Link &lk, const Frame &child) const {
+		auto it = full_time_max.find(ToUpper(child.name));
+		if (it != full_time_max.end()) {
+			return it->second;
+		}
+		double m = -std::numeric_limits<double>::infinity();
+		for (size_t r = 0; r < child.nrows; r++) {
+			const double t = lk.Time((uint32_t)r);
+			if (std::isfinite(t) && t > m) {
+				m = t;
+			}
+		}
+		return m;
+	}
 
 	int Find(const std::string &t) const {
 		for (size_t i = 0; i < tables.size(); i++) {

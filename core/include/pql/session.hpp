@@ -322,7 +322,9 @@ inline const TableInfo *FindLoad(const std::vector<const TableInfo *> &to_load, 
 
 inline bool PushdownApplies(const Statement &stmt, const Model *model, const SessionOptions &opt,
                             const std::vector<const TableInfo *> &to_load, const std::vector<ForeignKey> &fks) {
-	if (!opt.push_entity_filter || !model || stmt.kind != StmtKind::PREDICT || !stmt.filter) {
+	const bool scoring =
+	    stmt.kind == StmtKind::PREDICT || stmt.kind == StmtKind::BACKTEST || stmt.kind == StmtKind::EXPLAIN;
+	if (!opt.push_entity_filter || !model || !scoring || !stmt.filter) {
 		return false;
 	}
 	if (model->spec_stmt.every.present && !stmt.anchor_is_literal) {
@@ -528,7 +530,8 @@ inline std::string FilterSql(const FilterNode *f, const TableInfo &t) {
 
 inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vector<const TableInfo *> &to_load,
                            std::map<std::string, std::vector<size_t>> &keep_of, const std::vector<ForeignKey> &fks,
-                           const SessionOptions &opt, std::map<std::string, Frame> &frames) {
+                           const SessionOptions &opt, std::map<std::string, Frame> &frames,
+                           std::set<std::string> &filtered) {
 	const TableInfo *et = FindLoad(to_load, stmt.entity_table);
 	if (!et) {
 		return;
@@ -595,9 +598,50 @@ inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vect
 			}
 			h.CheckInterrupt();
 			frames[up] = h.reader().LoadWhere(*t, keep_of[up], filter);
+			filtered.insert(up);
 			progress = true;
 		}
 	}
+}
+
+inline bool FillFullTimeMax(host::Host &h, Database &db, const std::vector<const TableInfo *> &to_load,
+                            const std::set<std::string> &filtered, const std::string &target_table) {
+	for (const Link &lk : db.links) {
+		const std::string up = ToUpper(lk.child_table);
+		if (!Same(lk.child_table, target_table) || !filtered.count(up) || !lk.dated || db.full_time_max.count(up)) {
+			continue;
+		}
+		if (!lk.time_source.empty() || lk.child_time_col < 0) {
+			return false;
+		}
+		const TableInfo *t = FindLoad(to_load, lk.child_table);
+		const std::string col_name = db.At(lk.child_table).columns[(size_t)lk.child_time_col].name;
+		int ci = -1;
+		for (size_t c = 0; t && c < t->columns.size(); c++) {
+			if (Same(t->columns[c], col_name)) {
+				ci = (int)c;
+			}
+		}
+		if (ci < 0) {
+			return false;
+		}
+		host::RowFilter latest;
+		const std::string col = SqlIdent(t->columns[(size_t)ci]);
+		latest.sql = col + " >= (SELECT max(" + col + ") FROM " + SqlIdent(t->schema) + "." + SqlIdent(t->name) + ")";
+		h.CheckInterrupt();
+		const Frame f = h.reader().LoadWhere(*t, {(size_t)ci}, latest);
+		double m = -std::numeric_limits<double>::infinity();
+		for (size_t r = 0; r < f.nrows; r++) {
+			if (f.columns[0].valid[r] && std::isfinite(f.columns[0].num[r]) && f.columns[0].num[r] > m) {
+				m = f.columns[0].num[r];
+			}
+		}
+		if (!std::isfinite(m)) {
+			return false;
+		}
+		db.full_time_max[up] = m;
+	}
+	return true;
 }
 
 inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *model, const SessionOptions &opt,
@@ -732,8 +776,9 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 	}
 
 	std::map<std::string, Frame> frames;
+	std::set<std::string> filtered;
 	if (!schema_only && PushdownApplies(stmt, model, opt, to_load, all_fks)) {
-		LoadPushedDown(h, stmt, to_load, keep_of, all_fks, opt, frames);
+		LoadPushedDown(h, stmt, to_load, keep_of, all_fks, opt, frames, filtered);
 	}
 	Database db;
 	for (const TableInfo *t : to_load) {
@@ -766,6 +811,14 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 		}
 	}
 	db.BuildLinks(stmt.graph_tables);
+	if (!filtered.empty() && stmt.kind != StmtKind::PREDICT && !FillFullTimeMax(h, db, to_load, filtered, model->spec_stmt.target.target_table)) {
+		SessionOptions full = opt;
+		full.push_entity_filter = false;
+		if (loaded) {
+			loaded->clear();
+		}
+		return LoadDatabase(h, stmt, model, full, schema_only, loaded);
+	}
 	return db;
 }
 
