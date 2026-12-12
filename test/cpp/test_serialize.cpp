@@ -133,6 +133,13 @@ int main() {
 	fails += RoundTrip("mlp forecast",
 	                   "TRAIN MODEL f PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS OPTIONS (epochs = 20)",
 	                   "PREDICT EXISTS(events) FOR users USING MODEL f", false);
+	fails += RoundTrip("gbdt forecast",
+	                   "TRAIN MODEL g PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS OPTIONS (arch = 'gbdt', trees = 40)",
+	                   "PREDICT EXISTS(events) FOR users USING MODEL g", false);
+	fails += RoundTrip("gbdt sum with split",
+	                   "TRAIN MODEL gs PREDICT SUM(events.amount) FOR users AT ts HORIZON 30 DAYS "
+	                   "SPLIT TEMPORAL VALIDATE FROM '1972-03-11' TEST FROM '1972-06-19' OPTIONS (arch = 'gbdt')",
+	                   "PREDICT SUM(events.amount) FOR users WHERE plan = 'premium' USING MODEL gs", true);
 	fails += RoundTrip("mlp sum with split",
 	                   "TRAIN MODEL s PREDICT SUM(events.amount) FOR users AT ts HORIZON 30 DAYS "
 	                   "SPLIT TEMPORAL VALIDATE FROM '1972-03-11' TEST FROM '1972-06-19' OPTIONS (epochs = 10)",

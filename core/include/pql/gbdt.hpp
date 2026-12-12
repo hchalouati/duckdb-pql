@@ -1,0 +1,333 @@
+// Part of PQL; include "pql/pql.hpp", which brings in every part in order.
+#pragma once
+
+#include "pql/learner.hpp"
+
+namespace pql {
+
+struct GbdtLearner : Learner {
+	struct Node {
+		int32_t feature = -1;
+		float threshold = 0.0f;
+		int32_t left = -1, right = -1;
+		float value = 0.0f;
+	};
+	std::vector<Node> nodes;
+	std::vector<int32_t> roots;
+	double base_score = 0.0;
+
+	const char *Arch() const override {
+		return "gbdt";
+	}
+	bool Explainable() const override {
+		return true;
+	}
+	size_t ParamBytes() const override {
+		return nodes.size() * sizeof(Node) + roots.size() * sizeof(int32_t);
+	}
+	void EntityInputs(const FeatureSpec &features, std::vector<std::string> &numeric,
+	                  const std::vector<FeatureSpec::CatCol> *&cats) const override {
+		for (const auto &sc : features.self_cols) {
+			numeric.push_back(sc.name);
+		}
+		cats = &features.cat_cols;
+	}
+
+	double TreeValue(int32_t root, const float *x) const {
+		int32_t n = root;
+		while (nodes[(size_t)n].feature >= 0) {
+			const Node &nd = nodes[(size_t)n];
+			n = x[nd.feature] <= nd.threshold ? nd.left : nd.right;
+		}
+		return nodes[(size_t)n].value;
+	}
+	double Raw(const float *x) const {
+		double s = base_score;
+		for (int32_t r : roots) {
+			s += TreeValue(r, x);
+		}
+		return s;
+	}
+	void Score(const ScoreContext &ctx, const std::vector<size_t> &rows, std::vector<double> &out) const override {
+		out.assign(rows.size(), 0.0);
+		for (size_t i = 0; i < rows.size(); i++) {
+			if (ctx.cancelled && (i & 0xFFFF) == 0) {
+				ctx.cancelled();
+			}
+			const Example &e = ctx.ds.examples[rows[i]];
+			out[i] = ctx.target.Decode(Raw(ctx.ds.Row(rows[i])), e.base);
+		}
+	}
+
+	struct Bin {
+		double g = 0, h = 0;
+		uint32_t c = 0;
+	};
+	struct Split {
+		double gain = 0;
+		int feature = -1;
+		int bin = -1;
+	};
+	struct Leaf {
+		size_t begin = 0, end = 0;
+		int32_t node = -1;
+		std::vector<Bin> hist;
+		Split best;
+		double g = 0, h = 0;
+	};
+
+	void Fit(const FitContext &ctx, TrainReport &rep) override {
+		const Dataset &ds = ctx.ds;
+		const Statement &stmt = ctx.stmt;
+		const bool binary = ctx.target.classification;
+		const int width = ctx.features.width;
+		const std::vector<size_t> &tr = ctx.train, &va = ctx.val, &te = ctx.test;
+		const int max_trees = (int)stmt.options.Num("TREES", 1000);
+		const int max_leaves = (int)stmt.options.Num("LEAVES", 31);
+		const double lr = stmt.options.Num("LR", 0.05);
+		const double lambda = 1.0;
+		const int patience = 50;
+		const size_t n = tr.size();
+		const size_t min_leaf = std::max<size_t>(5, std::min<size_t>(100, n / 100));
+		rep.width = width;
+		nodes.clear();
+		roots.clear();
+		if (n == 0 || width == 0) {
+			return;
+		}
+
+		std::vector<std::vector<float>> cuts((size_t)width);
+		{
+			const size_t stride = std::max<size_t>(1, n / 200000);
+			std::vector<float> v;
+			for (int f = 0; f < width; f++) {
+				v.clear();
+				for (size_t i = 0; i < n; i += stride) {
+					v.push_back(ds.Row(tr[i])[f]);
+				}
+				std::sort(v.begin(), v.end());
+				v.erase(std::unique(v.begin(), v.end()), v.end());
+				std::vector<float> &c = cuts[(size_t)f];
+				if (v.size() <= 256) {
+					c.assign(v.begin(), v.empty() ? v.end() : v.end() - 1);
+				} else {
+					for (int q = 1; q < 256; q++) {
+						const float x = v[v.size() * (size_t)q / 256];
+						if (c.empty() || x > c.back()) {
+							c.push_back(x);
+						}
+					}
+				}
+			}
+		}
+		std::vector<uint8_t> bins(n * (size_t)width);
+		for (size_t i = 0; i < n; i++) {
+			const float *x = ds.Row(tr[i]);
+			uint8_t *b = &bins[i * (size_t)width];
+			for (int f = 0; f < width; f++) {
+				const std::vector<float> &c = cuts[(size_t)f];
+				b[f] = (uint8_t)(std::lower_bound(c.begin(), c.end(), x[f]) - c.begin());
+			}
+		}
+
+		std::vector<float> y(n);
+		double ysum = 0;
+		for (size_t i = 0; i < n; i++) {
+			const double l = ds.examples[tr[i]].label;
+			y[i] = (float)(binary ? (l > 0.5 ? 1.0 : 0.0) : ctx.target.Encode(l));
+			ysum += y[i];
+		}
+		if (binary) {
+			const double p = std::min(1.0 - 1e-6, std::max(1e-6, ysum / double(n)));
+			base_score = std::log(p / (1.0 - p));
+		} else {
+			base_score = ysum / double(n);
+		}
+		std::vector<double> F(n, base_score);
+		std::vector<double> fva(va.size(), base_score);
+		std::vector<float> g(n), h(n);
+		std::vector<uint32_t> idx(n);
+		std::vector<double> scores;
+
+		auto build_hist = [&](Leaf &lf) {
+			lf.hist.assign((size_t)width * 256, Bin());
+			Bin *hb = lf.hist.data();
+			for (size_t k = lf.begin; k < lf.end; k++) {
+				const uint32_t i = idx[k];
+				const uint8_t *b = &bins[(size_t)i * (size_t)width];
+				const double gi = g[i], hi = h[i];
+				for (int f = 0; f < width; f++) {
+					Bin &bb = hb[(size_t)f * 256 + b[f]];
+					bb.g += gi;
+					bb.h += hi;
+					bb.c++;
+				}
+			}
+		};
+		auto find_split = [&](Leaf &lf) {
+			lf.best = Split();
+			const size_t cnt = lf.end - lf.begin;
+			if (cnt < 2 * min_leaf) {
+				return;
+			}
+			const double parent = lf.g * lf.g / (lf.h + lambda);
+			for (int f = 0; f < width; f++) {
+				const size_t nb = cuts[(size_t)f].size();
+				if (nb == 0) {
+					continue;
+				}
+				const Bin *hb = &lf.hist[(size_t)f * 256];
+				double gl = 0, hl = 0;
+				size_t cl = 0;
+				for (size_t b = 0; b < nb; b++) {
+					gl += hb[b].g;
+					hl += hb[b].h;
+					cl += hb[b].c;
+					if (cl < min_leaf) {
+						continue;
+					}
+					if (cnt - cl < min_leaf) {
+						break;
+					}
+					const double gr = lf.g - gl, hr = lf.h - hl;
+					const double gain = gl * gl / (hl + lambda) + gr * gr / (hr + lambda) - parent;
+					if (gain > lf.best.gain) {
+						lf.best.gain = gain;
+						lf.best.feature = f;
+						lf.best.bin = (int)b;
+					}
+				}
+			}
+		};
+
+		const size_t ntr_val = va.size();
+		double best_val = -std::numeric_limits<double>::infinity();
+		size_t best_trees = 0;
+		int since_best = 0;
+		for (int t = 0; t < max_trees; t++) {
+			if (ctx.cancelled) {
+				ctx.cancelled();
+			}
+			for (size_t i = 0; i < n; i++) {
+				if (binary) {
+					const double p = 1.0 / (1.0 + std::exp(-F[i]));
+					g[i] = (float)(p - y[i]);
+					h[i] = (float)std::max(p * (1.0 - p), 1e-6);
+				} else {
+					const double d = F[i] - y[i];
+					g[i] = (float)(d > 1.0 ? 1.0 : (d < -1.0 ? -1.0 : d));
+					h[i] = 1.0f;
+				}
+				idx[i] = (uint32_t)i;
+			}
+			const int32_t root = (int32_t)nodes.size();
+			nodes.push_back(Node());
+			roots.push_back(root);
+			std::vector<Leaf> leaves(1);
+			Leaf &r0 = leaves[0];
+			r0.begin = 0;
+			r0.end = n;
+			r0.node = root;
+			for (size_t i = 0; i < n; i++) {
+				r0.g += g[i];
+				r0.h += h[i];
+			}
+			build_hist(r0);
+			find_split(r0);
+			while ((int)leaves.size() < max_leaves) {
+				int pick = -1;
+				for (size_t l = 0; l < leaves.size(); l++) {
+					if (leaves[l].best.feature >= 0 && (pick < 0 || leaves[l].best.gain > leaves[(size_t)pick].best.gain)) {
+						pick = (int)l;
+					}
+				}
+				if (pick < 0) {
+					break;
+				}
+				if (ctx.cancelled) {
+					ctx.cancelled();
+				}
+				Leaf parent = std::move(leaves[(size_t)pick]);
+				const int f = parent.best.feature;
+				const int b = parent.best.bin;
+				uint32_t *mid = std::stable_partition(
+				    idx.data() + parent.begin, idx.data() + parent.end,
+				    [&](uint32_t i) { return bins[(size_t)i * (size_t)width + (size_t)f] <= (uint8_t)b; });
+				Leaf left, right;
+				left.begin = parent.begin;
+				left.end = (size_t)(mid - idx.data());
+				right.begin = left.end;
+				right.end = parent.end;
+				Node &pn = nodes[(size_t)parent.node];
+				pn.feature = f;
+				pn.threshold = cuts[(size_t)f][(size_t)b];
+				pn.left = (int32_t)nodes.size();
+				pn.right = pn.left + 1;
+				left.node = pn.left;
+				right.node = pn.right;
+				nodes.push_back(Node());
+				nodes.push_back(Node());
+				Leaf &small = (left.end - left.begin) <= (right.end - right.begin) ? left : right;
+				Leaf &large = (&small == &left) ? right : left;
+				build_hist(small);
+				large.hist = std::move(parent.hist);
+				for (size_t k = 0; k < large.hist.size(); k++) {
+					large.hist[k].g -= small.hist[k].g;
+					large.hist[k].h -= small.hist[k].h;
+					large.hist[k].c -= small.hist[k].c;
+				}
+				for (size_t k = small.begin; k < small.end; k++) {
+					small.g += g[idx[k]];
+					small.h += h[idx[k]];
+				}
+				large.g = parent.g - small.g;
+				large.h = parent.h - small.h;
+				find_split(left);
+				find_split(right);
+				leaves[(size_t)pick] = std::move(left);
+				leaves.push_back(std::move(right));
+			}
+			for (Leaf &lf : leaves) {
+				const float v = (float)(-lf.g / (lf.h + lambda) * lr);
+				nodes[(size_t)lf.node].value = v;
+				for (size_t k = lf.begin; k < lf.end; k++) {
+					F[idx[k]] += v;
+				}
+			}
+			rep.epochs_run = t + 1;
+			if (ntr_val == 0) {
+				best_trees = roots.size();
+				continue;
+			}
+			scores.assign(ntr_val, 0.0);
+			for (size_t i = 0; i < ntr_val; i++) {
+				fva[i] += TreeValue(root, ds.Row(va[i]));
+				scores[i] = ctx.target.Decode(fva[i], ds.examples[va[i]].base);
+			}
+			const double m = FoldMetric(ds, va, scores, ctx.target);
+			if (!std::isnan(m) && m > best_val) {
+				best_val = m;
+				best_trees = roots.size();
+				since_best = 0;
+			} else if (++since_best >= patience) {
+				break;
+			}
+		}
+		if (std::isfinite(best_val) && best_trees < roots.size()) {
+			nodes.resize((size_t)roots[best_trees]);
+			roots.resize(best_trees);
+		}
+		if (std::isfinite(best_val)) {
+			rep.val_metric = binary ? best_val : -best_val;
+		}
+		if (!te.empty()) {
+			scores.assign(te.size(), 0.0);
+			for (size_t i = 0; i < te.size(); i++) {
+				scores[i] = ctx.target.Decode(Raw(ds.Row(te[i])), ds.examples[te[i]].base);
+			}
+			ReportTest(ds, te, scores, ctx.target, rep);
+		}
+	}
+};
+
+} // namespace pql

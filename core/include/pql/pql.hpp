@@ -111,6 +111,7 @@
 #include "pql/learner.hpp"
 #include "pql/mlp.hpp"
 #include "pql/sage.hpp"
+#include "pql/gbdt.hpp"
 #include "pql/train.hpp"
 #include "pql/predict.hpp"
 #include "pql/solver.hpp"

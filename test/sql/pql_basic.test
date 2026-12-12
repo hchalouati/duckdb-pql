@@ -328,6 +328,41 @@ statement ok
 TRAIN MODEL no_child PREDICT COUNT(visits) FOR members AT joined HORIZON 30 DAYS
   EXCLUDE (visits.id) OPTIONS (epochs = 10, hidden = 16);
 
+# gradient-boosted trees read the same features: they learn the plan rule, and
+# EXPLAIN can shuffle their inputs
+query I
+SELECT CAST(test < 0.5 AND test < baseline / 10 AS INTEGER)
+FROM pql_exec('TRAIN MODEL by_plan_gbdt PREDICT COUNT(visits) FOR members AT joined HORIZON 30 DAYS OPTIONS (arch = ''gbdt'')');
+----
+1
+
+query TI
+SELECT m.plan, CAST(round(avg(p.prediction)) AS INTEGER)
+FROM pql_exec('PREDICT COUNT(visits) FOR members USING MODEL by_plan_gbdt') p
+JOIN members m ON m.id = p.id
+GROUP BY m.plan ORDER BY m.plan;
+----
+basic	4
+premium	18
+trial	0
+
+query I
+SELECT CAST(feature LIKE 'plan%' AS INTEGER)
+FROM pql_exec('EXPLAIN MODEL by_plan_gbdt') ORDER BY importance DESC LIMIT 1;
+----
+1
+
+# a binary target is boosted on the log-loss and reads back as a probability
+statement ok
+TRAIN MODEL by_plan_gbdt_bin PREDICT EXISTS(visits) FOR members AT joined HORIZON 30 DAYS
+  OPTIONS (arch = 'gbdt', trees = 50, leaves = 8);
+
+query I
+SELECT CAST(min(prediction) >= 0 AND max(prediction) <= 1 AND count(DISTINCT round(prediction, 2)) >= 2 AS INTEGER)
+FROM pql_exec('PREDICT EXISTS(visits) FOR members USING MODEL by_plan_gbdt_bin');
+----
+1
+
 # EXCLUDE means the same thing whichever architecture is asked for
 statement ok
 TRAIN MODEL sage_excl PREDICT COUNT(visits) FOR members AT joined HORIZON 30 DAYS

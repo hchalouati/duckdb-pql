@@ -230,8 +230,12 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 }
 
 inline std::unique_ptr<Learner> MakeLearner(const Statement &stmt) {
-	if (ToUpper(stmt.options.Str("ARCH", "mlp")) == "SAGE") {
+	const std::string arch = ToUpper(stmt.options.Str("ARCH", "mlp"));
+	if (arch == "SAGE") {
 		return std::unique_ptr<Learner>(new SageLearner());
+	}
+	if (arch == "GBDT") {
+		return std::unique_ptr<Learner>(new GbdtLearner());
 	}
 	return std::unique_ptr<Learner>(new MlpLearner());
 }

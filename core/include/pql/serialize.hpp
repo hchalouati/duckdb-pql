@@ -280,6 +280,46 @@ inline FeatureSpec ReadFeatures(ArtifactReader &r) {
 	return f;
 }
 
+inline void WriteGbdt(ArtifactWriter &w, const GbdtLearner &m) {
+	w.F64(m.base_score);
+	w.Ints(std::vector<int>(m.roots.begin(), m.roots.end()));
+	w.U64(m.nodes.size());
+	for (const auto &nd : m.nodes) {
+		w.I32(nd.feature);
+		w.F32(nd.threshold);
+		w.I32(nd.left);
+		w.I32(nd.right);
+		w.F32(nd.value);
+	}
+}
+
+inline std::unique_ptr<Learner> ReadGbdt(ArtifactReader &r) {
+	std::unique_ptr<GbdtLearner> m(new GbdtLearner());
+	m->base_score = r.F64();
+	const std::vector<int> roots = r.Ints();
+	m->roots.assign(roots.begin(), roots.end());
+	m->nodes.resize(r.Count(20));
+	for (auto &nd : m->nodes) {
+		nd.feature = r.I32();
+		nd.threshold = r.F32();
+		nd.left = r.I32();
+		nd.right = r.I32();
+		nd.value = r.F32();
+	}
+	const int32_t n = (int32_t)m->nodes.size();
+	for (int32_t root : m->roots) {
+		if (root < 0 || root >= n) {
+			throw std::runtime_error("pql: the stored model has a tree outside its node table");
+		}
+	}
+	for (const auto &nd : m->nodes) {
+		if (nd.feature >= 0 && (nd.left < 0 || nd.left >= n || nd.right < 0 || nd.right >= n)) {
+			throw std::runtime_error("pql: the stored model has a tree node pointing outside its node table");
+		}
+	}
+	return std::unique_ptr<Learner>(m.release());
+}
+
 inline void WriteMlp(ArtifactWriter &w, const MlpLearner &m) {
 	w.I32(m.hidden);
 	w.Floats(m.w1);
@@ -470,6 +510,8 @@ inline std::string SerializeModel(const Model &m) {
 		artifact::WriteMlp(w, static_cast<const MlpLearner &>(*m.learner));
 	} else if (arch == "sage") {
 		artifact::WriteSage(w, static_cast<const SageLearner &>(*m.learner));
+	} else if (arch == "gbdt") {
+		artifact::WriteGbdt(w, static_cast<const GbdtLearner &>(*m.learner));
 	} else {
 		throw std::runtime_error("pql: cannot store a model with learner '" + arch + "'");
 	}
@@ -528,6 +570,8 @@ inline Model DeserializeModel(const std::string &bytes) {
 		m.learner = artifact::ReadMlp(r);
 	} else if (arch == "sage") {
 		m.learner = artifact::ReadSage(r);
+	} else if (arch == "gbdt") {
+		m.learner = artifact::ReadGbdt(r);
 	} else {
 		throw std::runtime_error("pql: the stored model has an unknown learner '" + arch + "'");
 	}
