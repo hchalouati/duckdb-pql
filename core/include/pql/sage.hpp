@@ -791,10 +791,56 @@ struct ChildEmbed {
 	// Backward needs nothing else from h, and reading eight bytes per child
 	// instead of C floats turns four scattered cache lines into one.
 	std::vector<std::vector<uint64_t>> hmask;
-	// per entity-edge, per grandchild relation: [N_child x gc_dim] messages
-	std::vector<std::vector<float>> psum; // prefix sums of h along the entity link
-	std::vector<std::vector<uint32_t>> off;
+	// Per entity-edge, the sum of h over the first vis children of a parent, kept
+	// only for the (parent, vis) pairs some example reads: a prefix sum over every
+	// child cost children x C floats, gigabytes on a large child table.
+	std::vector<std::vector<float>> snap;
+	std::vector<std::vector<uint32_t>> slot;
+	std::vector<std::vector<uint32_t>> mark_off;
+	std::vector<std::vector<std::pair<uint32_t, uint32_t>>> marks;
+	std::vector<float> run;
 };
+
+inline void PlanChildSnapshots(const Database &db, const SageSpec &spec, const Dataset &ds, const VisibleCounts &vc,
+                               int C, ChildEmbed &ce) {
+	const size_t E = spec.edges.size();
+	ce.snap.assign(E, {});
+	ce.slot.assign(E, {});
+	ce.mark_off.assign(E, {});
+	ce.marks.assign(E, {});
+	ce.run.assign((size_t)C, 0.0f);
+	for (size_t e = 0; e < E; e++) {
+		const Link &elk = db.links[(size_t)spec.edges[e].link];
+		const size_t nparents = elk.off.empty() ? 0 : elk.off.size() - 1;
+		std::vector<std::vector<std::pair<uint32_t, uint32_t>>> by_parent(nparents);
+		for (size_t x = 0; x < ds.Count(); x++) {
+			const uint32_t vis = vc.At(e, x);
+			const size_t p = ds.examples[x].entity_row;
+			if (vis > 0 && p < nparents) {
+				by_parent[p].push_back({vis, (uint32_t)x});
+			}
+		}
+		std::vector<uint32_t> &slot = ce.slot[e];
+		slot.assign(ds.Count(), UINT32_MAX);
+		std::vector<uint32_t> &moff = ce.mark_off[e];
+		moff.assign(nparents + 1, 0u);
+		std::vector<std::pair<uint32_t, uint32_t>> &marks = ce.marks[e];
+		uint32_t nslots = 0;
+		for (size_t p = 0; p < nparents; p++) {
+			moff[p] = (uint32_t)marks.size();
+			std::vector<std::pair<uint32_t, uint32_t>> &v = by_parent[p];
+			std::sort(v.begin(), v.end());
+			for (size_t j = 0; j < v.size(); j++) {
+				if (j == 0 || v[j].first != v[j - 1].first) {
+					marks.push_back({v[j].first, nslots++});
+				}
+				slot[v[j].second] = nslots - 1;
+			}
+		}
+		moff[nparents] = (uint32_t)marks.size();
+		ce.snap[e].assign((size_t)nslots * (size_t)C, 0.0f);
+	}
+}
 
 // Forward the child layer for every child row, each at its own timestamp, then
 // build the running sums the entity will read.
@@ -908,8 +954,6 @@ inline void ComputeChildEmbeddings(const Database &db, const SageSpec &spec, con
                                    const ChildStatic &cs, ChildEmbed &ce) {
 	const int C = cp.channels;
 	ce.hmask.resize(spec.edges.size());
-	ce.psum.resize(spec.edges.size());
-	ce.off.resize(spec.edges.size());
 
 	for (size_t e = 0; e < spec.edges.size(); e++) {
 		const Link &elk = db.links[(size_t)spec.edges[e].link];
@@ -921,17 +965,6 @@ inline void ComputeChildEmbeddings(const Database &db, const SageSpec &spec, con
 		const size_t nparents = elk.off.empty() ? 0 : elk.off.size() - 1;
 		if (ce.hmask[e].size() != N * words) {
 			ce.hmask[e].assign(N * words, 0ull);
-		}
-		if (ce.off[e].size() != nparents + 1) {
-			ce.off[e].assign(nparents + 1, 0u);
-			PrefixTotal(elk);
-			uint32_t total = 0;
-			for (size_t p = 0; p < nparents; p++) {
-				ce.off[e][p] = total;
-				total += elk.Count((uint32_t)p) + 1u;
-			}
-			ce.off[e][nparents] = total;
-			ce.psum[e].assign((size_t)total * (size_t)C, 0.0f);
 		}
 		const float *xc = cs.x_csr[e].data();
 		const size_t ngc = cp.gc_link[e].size();
@@ -949,16 +982,12 @@ inline void ComputeChildEmbeddings(const Database &db, const SageSpec &spec, con
 			ce.hbuf.assign(BLK * (size_t)C, 0.0f);
 		}
 		float *const hbuf = ce.hbuf.data();
-		float *const ps = ce.psum[e].data();
-
-		// Every parent's base row is zero; empty parents are never reached by the
-		// walk below, so they are cleared here.
-		for (size_t p = 0; p < nparents; p++) {
-			float *run = ps + (size_t)ce.off[e][p] * (size_t)C;
-			for (int k = 0; k < C; k++) {
-				run[k] = 0.0f;
-			}
-		}
+		float *const run = ce.run.data();
+		float *const snap = ce.snap[e].data();
+		const std::vector<uint32_t> &moff = ce.mark_off[e];
+		const std::vector<std::pair<uint32_t, uint32_t>> &marks = ce.marks[e];
+		size_t run_p = SIZE_MAX;
+		uint32_t mk = 0;
 
 		size_t p = 0;
 		for (size_t base = 0; base < N; base += BLK) {
@@ -992,14 +1021,19 @@ inline void ComputeChildEmbeddings(const Database &db, const SageSpec &spec, con
 				while (p + 1 < nparents && i >= elk.End((uint32_t)p)) {
 					p++;
 				}
-				// off[p] is Begin(p) + p, so the running row for link position i is
-				// i + p + 1 and its predecessor is i + p. No search, no per-parent
-				// bookkeeping.
+				if (p != run_p) {
+					std::fill(run, run + C, 0.0f);
+					run_p = p;
+					mk = moff[p];
+				}
 				const float *__restrict hu = hbuf + (size_t)r * (size_t)C;
-				float *__restrict cur = ps + (i + p + 1) * (size_t)C;
-				const float *__restrict prev = ps + (i + p) * (size_t)C;
 				for (int k = 0; k < C; k++) {
-					cur[k] = prev[k] + hu[k];
+					run[k] = run[k] + hu[k];
+				}
+				const uint32_t seen = (uint32_t)(i - elk.Begin((uint32_t)p) + 1);
+				while (mk < moff[p + 1] && marks[mk].first == seen) {
+					std::memcpy(snap + (size_t)marks[mk].second * (size_t)C, run, sizeof(float) * (size_t)C);
+					mk++;
 				}
 				// The row is in cache here, so the gate mask costs nothing extra.
 				uint64_t *mu = &ce.hmask[e][i * words];
@@ -1055,12 +1089,10 @@ inline void SageGather2(const SageSpec &spec, const SageFeatures &feat, const Ch
 				}
 				continue;
 			}
-			const uint32_t base = ce.off[e][ex.entity_row];
-			const float *hi = ce.psum[e].data() + (size_t)(base + vis) * (size_t)C;
-			const float *lo = ce.psum[e].data() + (size_t)base * (size_t)C;
+			const float *sum = ce.snap[e].data() + (size_t)ce.slot[e][exi] * (size_t)C;
 			const float inv = 1.0f / float(vis);
 			for (int k = 0; k < C; k++) {
-				out[k] = (hi[k] - lo[k]) * inv;
+				out[k] = (sum[k] - 0.0f) * inv;
 			}
 			out[C] = float(std::log1p(double(vis)));
 		}
@@ -1377,6 +1409,9 @@ struct SageLearner : Learner {
 		VisibleCounts vcounts;
 		BuildVisibleCounts(db, spec, ds, vcounts);
 		ChildEmbed ce;
+		if (n_layers >= 2) {
+			PlanChildSnapshots(db, spec, ds, vcounts, C, ce);
+		}
 		ChildStatic cstat;
 		ChildGrads cg;
 		ChildBackScratch cbs;
@@ -1590,6 +1625,7 @@ struct SageLearner : Learner {
 			cp.bias = tr.bias;
 			cp.w_gc = tr.w_gc;
 			BuildChildStatic(db, spec_s, cp, feats, cstat);
+			PlanChildSnapshots(db, spec_s, ds, vcounts, C, ce);
 			ComputeChildEmbeddings(db, spec_s, cp, cstat, ce);
 		} else {
 			prefix = BuildSagePrefix(db, spec_s, feats);
