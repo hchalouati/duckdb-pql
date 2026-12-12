@@ -16,6 +16,7 @@ namespace pql {
 struct TrainChunks {
 	std::function<void(double train_cutoff)> prepare;
 	MomentsSource moments;
+	TieSource ties;
 	std::function<Dataset(const FeatureSpec &spec, int anchor_col)> collect;
 };
 
@@ -93,7 +94,7 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 	}
 	model.features = FitFeatureSpec(db, entity, stmt, anchor_col, target_col, max_mean_cols,
 	                                (int)stmt.options.Num("MAX_CATEGORIES", 16), train_cutoff,
-	                                chunks ? &chunks->moments : nullptr);
+	                                chunks ? &chunks->moments : nullptr, chunks ? &chunks->ties : nullptr);
 	Dataset ds;
 	if (chunks) {
 		ds = chunks->collect(model.features, anchor_col);

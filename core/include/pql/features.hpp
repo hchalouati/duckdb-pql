@@ -125,6 +125,7 @@ struct FeatureSpec {
 		std::vector<int> mean_cols; // child numeric columns averaged in-window
 		std::vector<std::string> mean_names;
 		std::vector<double> mean_mu, mean_sd;
+		bool instants = false;
 	};
 	std::vector<SelfCol> self_cols;
 	std::vector<CatCol> cat_cols;
@@ -239,6 +240,13 @@ struct FeatureSpec {
 					out.emplace_back(name + "." + mn + ": mean" + suffix, 1);
 				}
 			}
+			if (la.instants) {
+				for (int w = 0; w < kNumWindows; w++) {
+					const std::string suffix = std::string(" ") + wname[w];
+					out.emplace_back(name + ": distinct times" + suffix, 1);
+					out.emplace_back(name + ": spacing of distinct times" + suffix, 1);
+				}
+			}
 		}
 		return out;
 	}
@@ -246,7 +254,7 @@ struct FeatureSpec {
 	// Per window: a count, a within-window recency, the spacing of the events, and
 	// one mean per selected child column. Plus one never-happened flag per link.
 	int PerLinkWidth(const LinkAgg &la) const {
-		return kNumWindows * (3 + (int)la.mean_cols.size()) + 1;
+		return kNumWindows * (3 + (int)la.mean_cols.size() + (la.instants ? 2 : 0)) + 1;
 	}
 	void ComputeWidth() {
 		width = (int)self_cols.size();
@@ -385,6 +393,7 @@ struct AggCache {
 		// Running sum of squared gaps between consecutive children, in days, so the
 		// spread of the gaps inside any window is two lookups like everything else.
 		std::vector<float> pgap2;
+		std::vector<uint32_t> pdist;
 	};
 	std::vector<LinkCache> links; // parallel to FeatureSpec::link_aggs
 };
@@ -419,6 +428,18 @@ inline AggCache BuildAggCache(const Database &db, const FeatureSpec &spec) {
 						run += g * g;
 					}
 					lc.pgap2[base + j + 1] = (float)run;
+				}
+			}
+		}
+		if (la.instants) {
+			lc.pdist.assign(total, 0u);
+			for (size_t p = 0; p < nparents; p++) {
+				const uint32_t b = lk.Begin((uint32_t)p), e = lk.End((uint32_t)p);
+				const uint32_t base = lc.off[p];
+				uint32_t run = 0;
+				for (uint32_t i = b; i < e; i++) {
+					run += (i == b || lk.Time(lk.flat[i]) != lk.Time(lk.flat[i - 1])) ? 1u : 0u;
+					lc.pdist[base + (i - b) + 1] = run;
 				}
 			}
 		}
@@ -523,6 +544,7 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
 			}
 		}
 		out[k++] = since < 0 ? 1.0f : 0.0f; // never happened at all
+		float inst[2 * kNumWindows] = {};
 		for (int w = 0; w < kNumWindows; w++) {
 			const double lo = anchor - kWindowDays[w] * kMicrosPerDay;
 			size_t start = 0;
@@ -566,12 +588,34 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
 				}
 			}
 			out[k++] = cv;
+			if (la.instants && n > 0) {
+				const uint32_t first = lc.pdist[base + start + 1] - lc.pdist[base + start];
+				const uint32_t nd = lc.pdist[base + visible] - lc.pdist[base + start] + (first ? 0u : 1u);
+				inst[2 * w] = float(std::log1p(double(nd)));
+				if (nd >= 2) {
+					const double span =
+					    (lk.Time(lk.flat[bslice + visible - 1]) - lk.Time(lk.flat[bslice + start])) / kMicrosPerDay;
+					const double ng = double(nd - 1);
+					const double mean_gap = span / ng;
+					const double sumsq = double(lc.pgap2[base + visible]) - double(lc.pgap2[base + start + 1]);
+					if (mean_gap > 1e-9) {
+						const double var = sumsq / ng - mean_gap * mean_gap;
+						const double c = std::sqrt(var > 0 ? var : 0.0) / mean_gap;
+						inst[2 * w + 1] = float(c > 4.0 ? 4.0 : c);
+					}
+				}
+			}
 			for (size_t mi = 0; mi < la.mean_cols.size(); mi++) {
 				const float sum = lc.psum[mi][base + visible] - lc.psum[mi][base + start];
 				const uint32_t m = lc.pcnt[mi][base + visible] - lc.pcnt[mi][base + start];
 				const double mu = mi < la.mean_mu.size() ? la.mean_mu[mi] : 0.0;
 				const double sd = mi < la.mean_sd.size() ? la.mean_sd[mi] : 1.0;
 				out[k++] = m ? float(((double(sum) / double(m)) - mu) / sd) : 0.0f;
+			}
+		}
+		if (la.instants) {
+			for (int j = 0; j < 2 * kNumWindows; j++) {
+				out[k++] = inst[j];
 			}
 		}
 	}
@@ -759,6 +803,68 @@ struct ColumnMoments {
 
 using MomentsSource = std::function<bool(const std::string &table, const std::string &column, ColumnMoments &)>;
 
+// Chunked training never holds a whole child table, so both paths estimate ties with one sketch.
+struct InstantCounter {
+	static const int kBits = 14;
+	std::vector<uint8_t> reg = std::vector<uint8_t>(size_t(1) << kBits, 0);
+	uint64_t rows = 0;
+
+	static uint64_t Mix(uint64_t x) {
+		x += 0x9E3779B97F4A7C15ULL;
+		x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+		return x ^ (x >> 31);
+	}
+	static uint64_t KeyHash(const Column &key, size_t r) {
+		if (key.type == ColType::CATEGORY) {
+			uint64_t h = 1469598103934665603ULL;
+			for (unsigned char ch : key.dict.values[key.code[r]]) {
+				h = (h ^ ch) * 1099511628211ULL;
+			}
+			return h;
+		}
+		uint64_t bits;
+		std::memcpy(&bits, &key.num[r], sizeof bits);
+		return bits;
+	}
+	void Add(uint64_t key_hash, double t) {
+		uint64_t tb;
+		std::memcpy(&tb, &t, sizeof tb);
+		const uint64_t h = Mix(key_hash ^ Mix(tb));
+		const size_t idx = (size_t)(h >> (64 - kBits));
+		uint64_t rest = h << kBits;
+		uint8_t rank = 1;
+		while (rank <= 64 - kBits && !(rest & (uint64_t(1) << 63))) {
+			rest <<= 1;
+			rank++;
+		}
+		if (rank > reg[idx]) {
+			reg[idx] = rank;
+		}
+		rows++;
+	}
+	double TieShare() const {
+		if (rows == 0) {
+			return 0.0;
+		}
+		const double m = double(reg.size());
+		double sum = 0;
+		size_t zeros = 0;
+		for (uint8_t v : reg) {
+			sum += std::ldexp(1.0, -(int)v);
+			zeros += v == 0;
+		}
+		double distinct = 0.7213 / (1.0 + 1.079 / m) * m * m / sum;
+		if (distinct <= 2.5 * m && zeros > 0) {
+			distinct = m * std::log(m / double(zeros));
+		}
+		const double share = 1.0 - distinct / double(rows);
+		return share > 0 ? share : 0.0;
+	}
+};
+using TieSource = std::function<bool(const std::string &table, double &tie_share)>;
+static const double kInstantTieShare = 0.1;
+
 // A stored label is dated at the start of its window, so it passes the clock check while holding the answer.
 inline bool MirrorsEntityRows(const Link &lk, const Frame &entity, int anchor_col, const std::vector<uint32_t> &via) {
 	if (!lk.dated) {
@@ -795,7 +901,7 @@ inline bool MirrorsEntityRows(const Link &lk, const Frame &entity, int anchor_co
 inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const Statement &stmt, int anchor_col,
                                   int target_col, int max_mean_cols, int max_categories = 16,
                                   double train_cutoff = std::numeric_limits<double>::infinity(),
-                                  const MomentsSource *moments = nullptr) {
+                                  const MomentsSource *moments = nullptr, const TieSource *ties = nullptr) {
 	FeatureSpec spec;
 	// Only when the anchor is a real instant. An attribute model with no clock
 	// anywhere has nothing to take a phase of.
@@ -1000,6 +1106,22 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 			la.mean_names.push_back(cc.name);
 			la.mean_mu.push_back(mu);
 			la.mean_sd.push_back(sd > 1e-9 ? sd : 1.0);
+		}
+		if (lk.dated) {
+			double share = 0;
+			if (!(ties && (*ties)(lk.child_table, share)) && lk.child_key_col >= 0 && lk.ctime.size() == child.nrows) {
+				const Column &key = child.columns[(size_t)lk.child_key_col];
+				InstantCounter counter;
+				for (size_t r = 0; r < child.nrows; r++) {
+					const double t = lk.ctime[r];
+					if (!key.valid[r] || !std::isfinite(t) || (std::isfinite(train_cutoff) && t > train_cutoff)) {
+						continue;
+					}
+					counter.Add(InstantCounter::KeyHash(key, r), t);
+				}
+				share = counter.TieShare();
+			}
+			la.instants = share >= kInstantTieShare;
 		}
 		spec.link_aggs.push_back(la);
 	};

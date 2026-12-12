@@ -933,6 +933,14 @@ public:
 			out = it->second;
 			return true;
 		};
+		chunks_.ties = [this](const std::string &table, double &share) {
+			auto it = ties_.find(ToUpper(table));
+			if (it == ties_.end()) {
+				return false;
+			}
+			share = it->second;
+			return true;
+		};
 		chunks_.collect = [this](const FeatureSpec &spec, int anchor_col) { return Collect(spec, anchor_col); };
 	}
 
@@ -1019,6 +1027,7 @@ private:
 			const std::string &up = kv.first;
 			uint64_t row = 0;
 			double tmax = -std::numeric_limits<double>::infinity();
+			InstantCounter instants;
 			h_.reader().Scan(kv.second, keeps_[up], [&](Frame &f) {
 				h_.CheckInterrupt();
 				for (auto &c : f.columns) {
@@ -1045,6 +1054,15 @@ private:
 						}
 					}
 				}
+				const int kc = f.Find(keys_[up].second);
+				if (kc >= 0) {
+					const Column &key = f.columns[(size_t)kc];
+					for (size_t r = 0; r < f.nrows; r++) {
+						if (key.valid[r] && std::isfinite(ctime[r]) && (!bounded || ctime[r] <= cutoff)) {
+							instants.Add(InstantCounter::KeyHash(key, r), ctime[r]);
+						}
+					}
+				}
 				for (const auto &c : f.columns) {
 					if (!c.IsNumeric()) {
 						continue;
@@ -1058,6 +1076,7 @@ private:
 			});
 			rows_[up] = row;
 			tmax_[up] = tmax;
+			ties_[up] = instants.TieShare();
 		}
 	}
 
@@ -1154,6 +1173,7 @@ private:
 	std::map<std::pair<std::string, std::string>, ColumnMoments> moments_;
 	std::map<std::string, uint64_t> rows_;
 	std::map<std::string, double> tmax_;
+	std::map<std::string, double> ties_;
 };
 
 class Runner {

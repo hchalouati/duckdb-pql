@@ -4,7 +4,7 @@
 
 namespace pql {
 
-static const uint32_t kArtifactFormat = 2;
+static const uint32_t kArtifactFormat = 3;
 static const char kArtifactMagic[4] = {'P', 'Q', 'L', 'M'};
 
 class ArtifactWriter {
@@ -243,6 +243,7 @@ inline void WriteFeatures(ArtifactWriter &w, const FeatureSpec &f) {
 		w.Strs(la.mean_names);
 		w.Doubles(la.mean_mu);
 		w.Doubles(la.mean_sd);
+		w.Bool(la.instants);
 	}
 	w.Bool(f.anchor_cycles);
 	w.I32(f.width);
@@ -272,6 +273,7 @@ inline FeatureSpec ReadFeatures(ArtifactReader &r) {
 		la.mean_names = r.Strs();
 		la.mean_mu = r.Doubles();
 		la.mean_sd = r.Doubles();
+		la.instants = r.Bool();
 	}
 	f.anchor_cycles = r.Bool();
 	f.width = r.I32();

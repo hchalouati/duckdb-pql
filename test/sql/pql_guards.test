@@ -494,3 +494,31 @@ SELECT CAST(count(DISTINCT round(prediction, 6)) > 1 AS INTEGER)
 FROM pql_exec('PREDICT weeks.label FOR weeks WHERE ts = ''2024-04-05'' USING MODEL wsage');
 ----
 1
+
+# Rows that share an instant (the items of one basket) are counted as visits as
+# well as rows, but only where such ties are common.
+statement ok
+CREATE TABLE shoppers AS
+  SELECT i AS id, TIMESTAMP '2024-01-20' + INTERVAL '1 day' * (i % 10) AS ts FROM range(300) t(i);
+
+statement ok
+CREATE TABLE basket_items AS
+  SELECT row_number() OVER () AS id, s.id AS shoppers_id,
+         TIMESTAMP '2024-01-01' + INTERVAL '1 day' * (v * (3 + s.id % 9)) AS bought, 1.0 + k AS price
+  FROM shoppers s, range(6) r(v), range(3) q(k) WHERE v < 1 + s.id % 6;
+
+statement ok
+CREATE TABLE single_visits AS
+  SELECT row_number() OVER () AS id, s.id AS shoppers_id,
+         TIMESTAMP '2024-01-01' + INTERVAL '1 day' * (v * (3 + s.id % 9)) AS seen
+  FROM shoppers s, range(6) r(v) WHERE v < 1 + s.id % 6;
+
+statement ok
+TRAIN MODEL baskets PREDICT COUNT(basket_items) FOR shoppers AT ts HORIZON 7 DAYS OPTIONS (epochs = 2);
+
+query II
+SELECT count(*) FILTER (WHERE feature LIKE 'basket_items: distinct times%'),
+       count(*) FILTER (WHERE feature LIKE 'single_visits: distinct times%')
+FROM pql_exec('EXPLAIN MODEL baskets');
+----
+5	0
