@@ -413,3 +413,49 @@ FROM pql_exec('EXPLAIN MODEL wtypes')
 WHERE feature NOT LIKE 'widget_hits%' AND feature NOT LIKE 'anchor%';
 ----
 big, colour (category), flag, price, small
+
+# A table of stored labels for the same rows is dated at the start of each label
+# window, so it passes the clock check and would hand the model its answer.
+statement ok
+CREATE TABLE weeks AS
+  SELECT row_number() OVER () AS id, u.id AS user_id,
+         TIMESTAMP '2024-03-01' + INTERVAL '7 days' * w AS ts, ((u.id + w) % 2) AS label
+  FROM users u, range(20) r(w);
+
+statement ok
+CREATE TABLE week_labels AS SELECT id, user_id, ts, label FROM weeks;
+
+statement error
+TRAIN MODEL bad PREDICT weeks.label FOR weeks AT ts OPTIONS (epochs = 2);
+----
+<REGEX>:.*'week_labels' has a row for the same users at the same instant.*USING GRAPH.*
+
+statement ok
+TRAIN MODEL wk PREDICT weeks.label FOR weeks AT ts USING GRAPH (weeks, users, events) OPTIONS (epochs = 2);
+
+# A table whose rows all come after the training era taught the model nothing,
+# so what it holds at prediction time must not move the predictions.
+statement ok
+CREATE TABLE late AS
+  SELECT row_number() OVER () AS id, u.id AS user_id,
+         TIMESTAMP '2024-05-01' + INTERVAL '1 day' * (u.id % 9) AS ts, (u.id % 7) * 1.0 AS v
+  FROM users u;
+
+statement ok
+TRAIN MODEL wl PREDICT weeks.label FOR weeks AT ts USING GRAPH (weeks, users, events, late)
+  SPLIT TEMPORAL VALIDATE FROM '2024-04-15' TEST FROM '2024-05-15' OPTIONS (epochs = 5);
+
+statement ok
+CREATE TABLE late_p1 AS SELECT * FROM pql_exec('PREDICT weeks.label FOR weeks WHERE ts >= ''2024-05-15'' USING MODEL wl');
+
+statement ok
+UPDATE late SET v = v * 1000 + 50;
+
+statement ok
+CREATE TABLE late_p2 AS SELECT * FROM pql_exec('PREDICT weeks.label FOR weeks WHERE ts >= ''2024-05-15'' USING MODEL wl');
+
+query II
+SELECT CAST(count(*) > 0 AS INTEGER), count(*) FILTER (WHERE a.prediction IS DISTINCT FROM b.prediction)
+FROM late_p1 a JOIN late_p2 b USING (id);
+----
+1	0

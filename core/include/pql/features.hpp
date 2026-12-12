@@ -645,6 +645,31 @@ struct Dataset {
 	}
 };
 
+inline std::vector<uint8_t> SlotsWithoutTrainingHistory(const FeatureSpec &spec, const Dataset &ds,
+                                                        const std::vector<size_t> &train) {
+	std::vector<uint8_t> frozen((size_t)spec.width, 0);
+	size_t k = spec.self_cols.size() + (spec.anchor_cycles ? (size_t)FeatureSpec::kCycleSlots : 0);
+	for (const auto &cc : spec.cat_cols) {
+		k += (size_t)cc.Width();
+	}
+	for (const auto &la : spec.link_aggs) {
+		const size_t w = (size_t)spec.PerLinkWidth(la);
+		const size_t count_all = k + 1 + (size_t)(kNumWindows - 1) * (3 + la.mean_cols.size());
+		bool seen = false;
+		for (size_t i : train) {
+			if (ds.Row(i)[count_all] != 0.0f) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen && !train.empty()) {
+			std::fill(frozen.begin() + (std::ptrdiff_t)k, frozen.begin() + (std::ptrdiff_t)(k + w), 1);
+		}
+		k += w;
+	}
+	return frozen;
+}
+
 // The 60/20/20 split by anchor, or the boundaries an explicit SPLIT names.
 // Always forward in time, never a shuffle, so validation and test sit after
 // everything the model was fitted on.
@@ -733,6 +758,39 @@ struct ColumnMoments {
 };
 
 using MomentsSource = std::function<bool(const std::string &table, const std::string &column, ColumnMoments &)>;
+
+// A stored label is dated at the start of its window, so it passes the clock check while holding the answer.
+inline bool MirrorsEntityRows(const Link &lk, const Frame &entity, int anchor_col, const std::vector<uint32_t> &via) {
+	if (!lk.dated) {
+		return false;
+	}
+	const Column &ac = entity.columns[(size_t)anchor_col];
+	size_t anchored = 0, mirrored = 0;
+	for (size_t r = 0; r < entity.nrows; r++) {
+		if (!ac.valid[r]) {
+			continue;
+		}
+		anchored++;
+		const uint32_t p = via[r];
+		if (p == UINT32_MAX) {
+			continue;
+		}
+		const double t = ac.num[r];
+		uint32_t lo = lk.Begin(p), hi = lk.End(p);
+		while (lo < hi) {
+			const uint32_t mid = lo + (hi - lo) / 2;
+			if (lk.Time(lk.flat[mid]) < t) {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		if (lo < lk.End(p) && lk.Time(lk.flat[lo]) == t) {
+			mirrored++;
+		}
+	}
+	return anchored > 0 && mirrored * 2 >= anchored;
+}
 
 inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const Statement &stmt, int anchor_col,
                                   int target_col, int max_mean_cols, int max_categories = 16,
@@ -970,6 +1028,12 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 			}
 			if (via.empty()) {
 				via = InvertLink(up, entity.nrows);
+			}
+			if (target_col >= 0 && anchor_col >= 0 && MirrorsEntityRows(lk, entity, anchor_col, via)) {
+				throw std::runtime_error("pql: '" + lk.child_table + "' has a row for the same " + up.parent_table +
+				                         " at the same instant as most rows of '" + entity.name +
+				                         "', so it reads like a copy of the rows being predicted and may hold "
+				                         "their labels. Leave it out with USING GRAPH.");
 			}
 			add_link(l, up.parent_table, via_key, &via);
 		}

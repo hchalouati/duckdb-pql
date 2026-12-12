@@ -109,6 +109,21 @@ struct MlpLearner : Learner {
 		const int width = ctx.features.width;
 		Init(width, (int)stmt.options.Num("HIDDEN", 64), seed);
 		std::vector<size_t> tr = ctx.train; // shuffled in place each epoch
+		const std::vector<uint8_t> frozen = SlotsWithoutTrainingHistory(ctx.features, ds, tr);
+		auto zero_frozen = [&](float *w) {
+			for (int j = 0; j < hidden; j++) {
+				float *row = w + (size_t)j * (size_t)width;
+				for (int i = 0; i < width; i++) {
+					if (frozen[(size_t)i]) {
+						row[i] = 0.0f;
+					}
+				}
+			}
+		};
+		const bool any_frozen = std::find(frozen.begin(), frozen.end(), 1) != frozen.end();
+		if (any_frozen) {
+			zero_frozen(w1.data());
+		}
 		const std::vector<size_t> &va = ctx.val, &te = ctx.test;
 		const size_t batch = (size_t)std::max(1.0, stmt.options.Num("BATCH", 64));
 		// One block for the whole run: activations, gradients and the batch's
@@ -249,6 +264,9 @@ struct MlpLearner : Learner {
 				}
 				BackThroughRelu(DH2, w2.data(), H1, DH1, B, hidden, hidden);
 				AccumOuter(DH1, X, gw1, B, width, hidden);
+				if (any_frozen) {
+					zero_frozen(gw1);
+				}
 				for (int i = 0; i < B; i++) {
 					const float *dh1 = &DH1[(size_t)i * (size_t)hidden];
 					for (int j = 0; j < hidden; j++) {
