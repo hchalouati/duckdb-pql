@@ -3,6 +3,7 @@
 // Part of PQL; include "pql/pql.hpp", which brings in every part in order.
 #pragma once
 
+#include <functional>
 #include "pql/data.hpp"
 
 namespace pql {
@@ -714,9 +715,29 @@ inline int ResolveAnchorColumn(const Frame &entity, const Statement &stmt) {
 // statistics. Fitting mean/sd over every row, including the folds the model will
 // be scored on, is transductive: harmless-looking, but it leaks the shape of the
 // test distribution into training.
+struct ColumnMoments {
+	double s0 = 0, s1 = 0, q0 = 0, q1 = 0;
+	uint64_t n0 = 0, n1 = 0;
+	void Add(uint64_t row, double num, uint8_t m) {
+		const double v = num * double(m);
+		if (row & 1u) {
+			s1 += v;
+			q1 += v * num;
+			n1 += m;
+		} else {
+			s0 += v;
+			q0 += v * num;
+			n0 += m;
+		}
+	}
+};
+
+using MomentsSource = std::function<bool(const std::string &table, const std::string &column, ColumnMoments &)>;
+
 inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const Statement &stmt, int anchor_col,
                                   int target_col, int max_mean_cols, int max_categories = 16,
-                                  double train_cutoff = std::numeric_limits<double>::infinity()) {
+                                  double train_cutoff = std::numeric_limits<double>::infinity(),
+                                  const MomentsSource *moments = nullptr) {
 	FeatureSpec spec;
 	// Only when the anchor is a real instant. An attribute model with no clock
 	// anywhere has nothing to take a phase of.
@@ -878,6 +899,8 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 				continue;
 			}
 			const Column &cc = child.columns[c];
+			ColumnMoments given;
+			const bool external = moments && (*moments)(lk.child_table, cc.name, given);
 			const double *cnum = cc.num.data();
 			const uint8_t *cval = cc.valid.data();
 			const size_t crows = child.nrows;
@@ -886,10 +909,10 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 			// multiply as before, so the loop stays branchless.
 			const bool bounded = lk.dated && std::isfinite(train_cutoff) && lk.ctime.size() == crows;
 			const double *ct = bounded ? lk.ctime.data() : nullptr;
-			double cs0 = 0, cs1 = 0, cq0 = 0, cq1 = 0;
-			uint64_t k0 = 0, k1 = 0;
+			double cs0 = given.s0, cs1 = given.s1, cq0 = given.q0, cq1 = given.q1;
+			uint64_t k0 = given.n0, k1 = given.n1;
 			size_t cr = 0;
-			for (; cr + 1 < crows; cr += 2) {
+			for (; !external && cr + 1 < crows; cr += 2) {
 				const uint8_t m0 = cval[cr] & (uint8_t)(!bounded || ct[cr] <= train_cutoff);
 				const uint8_t m1 = cval[cr + 1] & (uint8_t)(!bounded || ct[cr + 1] <= train_cutoff);
 				const double v0 = cnum[cr] * double(m0);
@@ -901,7 +924,7 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 				k0 += m0;
 				k1 += m1;
 			}
-			for (; cr < crows; cr++) {
+			for (; !external && cr < crows; cr++) {
 				const uint8_t m = cval[cr] & (uint8_t)(!bounded || ct[cr] <= train_cutoff);
 				const double v = cnum[cr] * double(m);
 				cs0 += v;
@@ -967,8 +990,12 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 	Dataset ds;
 	ds.width = spec.width;
 	// Bound the buffer up front: at most one row per entity.
-	ds.examples.reserve(entity.nrows);
-	ds.x.reserve(entity.nrows * (size_t)spec.width);
+	size_t at_most = entity.nrows;
+	if (only_rows) {
+		at_most = (size_t)std::count(only_rows->begin(), only_rows->end(), (uint8_t)1);
+	}
+	ds.examples.reserve(at_most);
+	ds.x.reserve(at_most * (size_t)spec.width);
 
 	int target_link = -1, value_col = -1;
 	const bool forecast = IsForecast(stmt.target.kind);

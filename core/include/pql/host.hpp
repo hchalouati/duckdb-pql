@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include "pql/pql.hpp"
 
 namespace pql {
@@ -48,6 +49,11 @@ struct Reader {
 	virtual Frame LoadWhere(const TableInfo &table, const std::vector<size_t> &keep, const RowFilter &filter) {
 		(void)filter;
 		return Load(table, keep);
+	}
+	// Same rows in the same order as Load, handed over in batches so a table need not fit in memory.
+	virtual void Scan(const TableInfo &table, const std::vector<size_t> &keep, const std::function<void(Frame &)> &batch) {
+		Frame f = Load(table, keep);
+		batch(f);
 	}
 };
 

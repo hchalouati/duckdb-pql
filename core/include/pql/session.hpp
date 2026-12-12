@@ -15,6 +15,7 @@ struct SessionOptions {
 	bool pin_model_schemas = false;
 	bool push_entity_filter = true;
 	size_t pushdown_max_keys = 100000;
+	size_t train_chunk_rows = 2000000;
 };
 
 namespace session {
@@ -678,8 +679,11 @@ inline bool FillFullTimeMax(host::Host &h, Database &db, const std::vector<const
 	return true;
 }
 
+using FrameSource = std::function<bool(const TableInfo &, const std::vector<size_t> &, Frame &)>;
+
 inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *model, const SessionOptions &opt,
-                             bool schema_only, std::vector<std::pair<std::string, std::string>> *loaded = nullptr) {
+                             bool schema_only, std::vector<std::pair<std::string, std::string>> *loaded = nullptr,
+                             const FrameSource *source = nullptr) {
 	std::vector<TableInfo> schema =
 	    ResolveNames(h.catalog().Tables(), h.catalog().SearchPath(), PinsFor(stmt, model, opt));
 	const std::vector<ForeignKey> all_fks = ForeignKeysFromSchema(h.catalog().ForeignKeys(), schema);
@@ -818,8 +822,11 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 	for (const TableInfo *t : to_load) {
 		const std::string up = ToUpper(t->name);
 		auto it = frames.find(up);
+		Frame given;
 		if (it != frames.end()) {
 			db.tables.push_back(std::move(it->second));
+		} else if (!schema_only && source && (*source)(*t, keep_of[up], given)) {
+			db.tables.push_back(std::move(given));
 		} else {
 			h.CheckInterrupt();
 			db.tables.push_back(schema_only ? EmptyFrame(*t, keep_of[up]) : h.reader().Load(*t, keep_of[up]));
@@ -853,7 +860,7 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 		if (loaded) {
 			loaded->clear();
 		}
-		return LoadDatabase(h, stmt, model, full, schema_only, loaded);
+		return LoadDatabase(h, stmt, model, full, schema_only, loaded, source);
 	}
 	return db;
 }
@@ -912,6 +919,232 @@ inline int EntityKeyColumn(const Database &db, const Frame &entity) {
 inline OutValue Metric(double v) {
 	return std::isnan(v) ? OutValue::Null(OutType::DOUBLE) : OutValue::Double(v);
 }
+
+class ChunkedTrain {
+public:
+	ChunkedTrain(host::Host &h, const Statement &stmt, const SessionOptions &opt) : h_(h), stmt_(stmt), opt_(opt) {
+		chunks_.prepare = [this](double cutoff) { Prepare(cutoff); };
+		chunks_.moments = [this](const std::string &table, const std::string &column, ColumnMoments &out) {
+			auto it = moments_.find({ToUpper(table), ToUpper(column)});
+			if (it == moments_.end()) {
+				return false;
+			}
+			out = it->second;
+			return true;
+		};
+		chunks_.collect = [this](const FeatureSpec &spec, int anchor_col) { return Collect(spec, anchor_col); };
+	}
+
+	bool Plan() {
+		if (opt_.train_chunk_rows == 0 || stmt_.kind != StmtKind::TRAIN || stmt_.every.present ||
+		    !stmt_.graph_tables.empty() || ToUpper(stmt_.options.Str("ARCH", "mlp")) == "SAGE") {
+			return false;
+		}
+		const std::vector<TableInfo> schema =
+		    ResolveNames(h_.catalog().Tables(), h_.catalog().SearchPath(), PinsFor(stmt_, nullptr, opt_));
+		const std::vector<ForeignKey> fks = ForeignKeysFromSchema(h_.catalog().ForeignKeys(), schema);
+		std::map<std::string, int> refs;
+		for (const auto &fk : fks) {
+			if (Same(fk.child_table, stmt_.entity_table) && !Same(fk.parent_table, stmt_.entity_table)) {
+				return false;
+			}
+			if (Same(fk.parent_table, stmt_.entity_table) && !Same(fk.child_table, stmt_.entity_table)) {
+				refs[ToUpper(fk.child_table)]++;
+				keys_[ToUpper(fk.child_table)] = {fk.parent_column, fk.child_column};
+			}
+		}
+		for (const auto &kv : refs) {
+			if (kv.second != 1) {
+				return false;
+			}
+			for (const auto &fk : fks) {
+				if (ToUpper(fk.parent_table) == kv.first) {
+					return false;
+				}
+			}
+			bool timed = false;
+			for (const auto &t : schema) {
+				if (ToUpper(t.name) == kv.first && !t.schema.empty()) {
+					for (ColType ty : t.types) {
+						timed = timed || ty == ColType::TIMESTAMP;
+					}
+				}
+			}
+			if (!timed) {
+				return false;
+			}
+		}
+		return !refs.empty();
+	}
+
+	bool LoadBase(std::vector<std::pair<std::string, std::string>> *loaded) {
+		FrameSource empty = [this](const TableInfo &t, const std::vector<size_t> &keep, Frame &out) {
+			const std::string up = ToUpper(t.name);
+			if (!keys_.count(up)) {
+				return false;
+			}
+			infos_[up] = t;
+			keeps_[up] = keep;
+			out = EmptyFrame(t, keep);
+			return true;
+		};
+		base_ = LoadDatabase(h_, stmt_, nullptr, opt_, false, loaded, &empty);
+		if (base_.tables.size() != infos_.size() + 1 || base_.Find(stmt_.entity_table) < 0) {
+			return false;
+		}
+		for (const auto &kv : infos_) {
+			const Frame &f = base_.At(kv.first);
+			if (Database::GuessTimeColumn(f) < 0) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	const Database &Base() const {
+		return base_;
+	}
+	const TrainChunks &Chunks() const {
+		return chunks_;
+	}
+
+private:
+	void Prepare(double cutoff) {
+		const bool bounded = std::isfinite(cutoff);
+		for (const auto &kv : infos_) {
+			const std::string &up = kv.first;
+			uint64_t row = 0;
+			double tmax = -std::numeric_limits<double>::infinity();
+			h_.reader().Scan(kv.second, keeps_[up], [&](Frame &f) {
+				h_.CheckInterrupt();
+				for (auto &c : f.columns) {
+					if (!c.IsNumeric()) {
+						continue;
+					}
+					for (size_t r = 0; r < f.nrows; r++) {
+						if (c.valid[r] && !std::isfinite(c.num[r])) {
+							c.valid[r] = 0;
+							c.num[r] = 0.0;
+						}
+					}
+				}
+				const int tc = Database::GuessTimeColumn(f);
+				std::vector<double> ctime(f.nrows, std::numeric_limits<double>::quiet_NaN());
+				if (tc >= 0) {
+					const Column &own = f.columns[(size_t)tc];
+					for (size_t r = 0; r < f.nrows; r++) {
+						if (own.valid[r]) {
+							ctime[r] = own.num[r];
+							if (std::isfinite(ctime[r]) && ctime[r] > tmax) {
+								tmax = ctime[r];
+							}
+						}
+					}
+				}
+				for (const auto &c : f.columns) {
+					if (!c.IsNumeric()) {
+						continue;
+					}
+					ColumnMoments &m = moments_[{up, ToUpper(c.name)}];
+					for (size_t r = 0; r < f.nrows; r++) {
+						m.Add(row + r, c.num[r], c.valid[r] & (uint8_t)(!bounded || ctime[r] <= cutoff));
+					}
+				}
+				row += f.nrows;
+			});
+			rows_[up] = row;
+			tmax_[up] = tmax;
+		}
+	}
+
+	Dataset Collect(const FeatureSpec &spec, int anchor_col) {
+		const std::string eup = ToUpper(stmt_.entity_table);
+		Frame &entity = base_.tables[(size_t)base_.Find(stmt_.entity_table)];
+		const size_t n = entity.nrows;
+		uint64_t most = 0;
+		for (const auto &kv : rows_) {
+			most = std::max(most, kv.second);
+		}
+		size_t parts = (size_t)((most + opt_.train_chunk_rows - 1) / opt_.train_chunk_rows);
+		if (parts > 1) {
+			parts = std::max(parts, (n + opt_.pushdown_max_keys - 1) / std::max<size_t>(1, opt_.pushdown_max_keys));
+		}
+		parts = std::max<size_t>(1, std::min(parts, std::max<size_t>(1, n)));
+		Dataset out;
+		out.width = spec.width;
+		for (size_t k = 0; k < parts; k++) {
+			std::vector<uint8_t> mask(n, 0);
+			std::fill(mask.begin() + (ptrdiff_t)(n * k / parts), mask.begin() + (ptrdiff_t)(n * (k + 1) / parts), 1);
+			std::map<std::string, host::RowFilter> filters;
+			for (const auto &kv : infos_) {
+				host::RowFilter f;
+				const auto &key = keys_[kv.first];
+				if (parts > 1 && BuildRowFilter(kv.second, {stmt_.entity_table, key.first, key.second}, entity, &mask,
+				                                opt_.pushdown_max_keys, f)) {
+					filters[kv.first] = f;
+				}
+			}
+			Frame held = std::move(entity);
+			FrameSource src = [&](const TableInfo &t, const std::vector<size_t> &keep, Frame &f) {
+				const std::string up = ToUpper(t.name);
+				if (up == eup) {
+					f = std::move(held);
+					return true;
+				}
+				if (!infos_.count(up)) {
+					return false;
+				}
+				h_.CheckInterrupt();
+				auto it = filters.find(up);
+				f = it == filters.end() ? h_.reader().Load(t, keep) : h_.reader().LoadWhere(t, keep, it->second);
+				return true;
+			};
+			Database part = LoadDatabase(h_, stmt_, nullptr, opt_, false, nullptr, &src);
+			const int pe = part.Find(stmt_.entity_table);
+			if (pe < 0) {
+				entity = std::move(held);
+				throw std::runtime_error("pql: the entity table vanished between two reads");
+			}
+			struct Restore {
+				Frame &to, &from;
+				~Restore() {
+					to = std::move(from);
+				}
+			} restore {entity, part.tables[(size_t)pe]};
+			bool same = part.links.size() == base_.links.size();
+			for (size_t l = 0; same && l < part.links.size(); l++) {
+				same = Same(part.links[l].child_table, base_.links[l].child_table) &&
+				       Same(part.links[l].parent_table, base_.links[l].parent_table) &&
+				       part.links[l].dated == base_.links[l].dated;
+			}
+			if (!same) {
+				throw std::runtime_error("pql: the tables changed while training read them; run TRAIN again");
+			}
+			for (const auto &kv : tmax_) {
+				part.full_time_max[kv.first] = kv.second;
+			}
+			const AggCache cache = BuildAggCache(part, spec);
+			Dataset piece = CollectExamples(part, stmt_, spec, cache, anchor_col, true, &mask);
+			out.examples.insert(out.examples.end(), piece.examples.begin(), piece.examples.end());
+			out.x.insert(out.x.end(), piece.x.begin(), piece.x.end());
+			out.censored += piece.censored;
+			out.no_anchor += piece.no_anchor;
+		}
+		return out;
+	}
+
+	host::Host &h_;
+	const Statement &stmt_;
+	SessionOptions opt_;
+	TrainChunks chunks_;
+	Database base_;
+	std::map<std::string, std::pair<std::string, std::string>> keys_;
+	std::map<std::string, TableInfo> infos_;
+	std::map<std::string, std::vector<size_t>> keeps_;
+	std::map<std::pair<std::string, std::string>, ColumnMoments> moments_;
+	std::map<std::string, uint64_t> rows_;
+	std::map<std::string, double> tmax_;
+};
 
 class Runner {
 public:
@@ -1041,10 +1274,17 @@ private:
 			                 stmt.model + " first");
 		}
 		std::vector<std::pair<std::string, std::string>> loaded;
-		Database db = LoadDatabase(h_, stmt, nullptr, opt_, false, &loaded);
 		Model model;
 		model.name = stmt.model;
-		auto rep = TrainModel(db, stmt, model, Cancel());
+		TrainReport rep;
+		ChunkedTrain chunked(h_, stmt, opt_);
+		if (chunked.Plan() && chunked.LoadBase(&loaded)) {
+			rep = TrainModel(chunked.Base(), stmt, model, Cancel(), &chunked.Chunks());
+		} else {
+			loaded.clear();
+			Database db = LoadDatabase(h_, stmt, nullptr, opt_, false, &loaded);
+			rep = TrainModel(db, stmt, model, Cancel());
+		}
 		model.table_schemas = loaded;
 		h_.models().Put(std::move(model), rep);
 		Begin(cols);

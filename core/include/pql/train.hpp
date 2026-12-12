@@ -13,8 +13,14 @@ namespace pql {
 // 13. Training
 // ===========================================================================
 
+struct TrainChunks {
+	std::function<void(double train_cutoff)> prepare;
+	MomentsSource moments;
+	std::function<Dataset(const FeatureSpec &spec, int anchor_col)> collect;
+};
+
 inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &model,
-                              const CancelCheck &cancelled = CancelCheck()) {
+                              const CancelCheck &cancelled = CancelCheck(), const TrainChunks *chunks = nullptr) {
 	TrainReport rep;
 	const Frame &entity = db.At(stmt.entity_table);
 	const int anchor_col = ResolveAnchorColumn(entity, stmt);
@@ -82,10 +88,19 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 		}
 	}
 	ValidateExcluded(db, entity, stmt);
+	if (chunks) {
+		chunks->prepare(train_cutoff);
+	}
 	model.features = FitFeatureSpec(db, entity, stmt, anchor_col, target_col, max_mean_cols,
-	                                (int)stmt.options.Num("MAX_CATEGORIES", 16), train_cutoff);
-	const AggCache cache = BuildAggCache(db, model.features);
-	Dataset ds = CollectExamples(db, stmt, model.features, cache, anchor_col, true);
+	                                (int)stmt.options.Num("MAX_CATEGORIES", 16), train_cutoff,
+	                                chunks ? &chunks->moments : nullptr);
+	Dataset ds;
+	if (chunks) {
+		ds = chunks->collect(model.features, anchor_col);
+	} else {
+		const AggCache cache = BuildAggCache(db, model.features);
+		ds = CollectExamples(db, stmt, model.features, cache, anchor_col, true);
+	}
 	if (ds.examples.empty()) {
 		if (ds.censored > 0) {
 			throw std::runtime_error("pql: all " + std::to_string(ds.censored) +
