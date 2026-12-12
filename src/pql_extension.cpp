@@ -15,13 +15,16 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
 #include "pql/classify.hpp"
 #include "pql/session.hpp"
 
+#include <cmath>
 #include <mutex>
+#include <sstream>
 
 namespace duckdb {
 
@@ -204,6 +207,35 @@ public:
 	}
 
 	pql::Frame Load(const pql::host::TableInfo &table, const std::vector<size_t> &keep) override {
+		return Read(table, keep, std::string(), true);
+	}
+
+	pql::Frame LoadWhere(const pql::host::TableInfo &table, const std::vector<size_t> &keep,
+	                     const pql::host::RowFilter &filter) override {
+		const std::string col = QuoteIdent(table.columns[filter.column]);
+		std::string list;
+		if (filter.text) {
+			for (const auto &t : filter.texts) {
+				list += (list.empty() ? "" : ", ") + KeywordHelper::WriteQuoted(t, '\'');
+			}
+		} else {
+			for (double v : filter.numbers) {
+				std::ostringstream os;
+				if (v == std::floor(v) && std::fabs(v) < 9.0e18) {
+					os << (int64_t)v;
+				} else {
+					os.precision(17);
+					os << v;
+				}
+				list += (list.empty() ? "" : ", ") + os.str();
+			}
+		}
+		const std::string lhs = filter.text ? "CAST(" + col + " AS VARCHAR)" : col;
+		return Read(table, keep, list.empty() ? " WHERE false" : " WHERE " + lhs + " IN (" + list + ")", false);
+	}
+
+	pql::Frame Read(const pql::host::TableInfo &table, const std::vector<size_t> &keep, const std::string &where,
+	                bool presize) {
 		pql::Frame frame;
 		frame.name = table.name;
 		frame.columns.resize(keep.size());
@@ -235,7 +267,7 @@ public:
 			return frame;
 		}
 		const std::string qualified = QuoteIdent(table.schema) + "." + QuoteIdent(table.name);
-		{
+		if (presize) {
 			auto count = Con().Query("SELECT count(*) FROM " + qualified);
 			if (count && !count->HasError()) {
 				auto ch = count->Fetch();
@@ -249,7 +281,7 @@ public:
 				}
 			}
 		}
-		auto result = Con().Query("SELECT " + select + " FROM " + qualified);
+		auto result = Con().Query("SELECT " + select + " FROM " + qualified + where);
 		if (result->HasError()) {
 			throw InvalidInputException("pql: cannot read table '%s': %s", table.name, result->GetError());
 		}

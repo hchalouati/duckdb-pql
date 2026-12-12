@@ -32,9 +32,21 @@ struct Catalog {
 	virtual std::vector<std::string> SearchPath() = 0;
 };
 
+struct RowFilter {
+	size_t column = 0;
+	bool text = false;
+	std::vector<double> numbers;
+	std::vector<std::string> texts;
+};
+
 struct Reader {
 	virtual ~Reader() = default;
 	virtual Frame Load(const TableInfo &table, const std::vector<size_t> &keep) = 0;
+	// Rows must keep the relative order Load gives them: ties in time are broken by row position.
+	virtual Frame LoadWhere(const TableInfo &table, const std::vector<size_t> &keep, const RowFilter &filter) {
+		(void)filter;
+		return Load(table, keep);
+	}
 };
 
 struct ModelStore {

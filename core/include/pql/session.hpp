@@ -10,6 +10,8 @@ namespace pql {
 struct SessionOptions {
 	bool stable_shape = false;
 	bool pin_model_schemas = false;
+	bool push_entity_filter = true;
+	size_t pushdown_max_keys = 100000;
 };
 
 namespace session {
@@ -300,6 +302,185 @@ inline Frame EmptyFrame(const TableInfo &t, const std::vector<size_t> &keep) {
 	return frame;
 }
 
+struct PushRule {
+	std::string src;
+	std::string src_col;
+	std::string dst_col;
+};
+
+inline const TableInfo *FindLoad(const std::vector<const TableInfo *> &to_load, const std::string &name) {
+	for (const TableInfo *t : to_load) {
+		if (Same(t->name, name)) {
+			return t;
+		}
+	}
+	return nullptr;
+}
+
+inline bool PushdownApplies(const Statement &stmt, const Model *model, const SessionOptions &opt,
+                            const std::vector<const TableInfo *> &to_load, const std::vector<ForeignKey> &fks) {
+	if (!opt.push_entity_filter || !model || stmt.kind != StmtKind::PREDICT || !stmt.filter) {
+		return false;
+	}
+	if (model->spec_stmt.every.present && !stmt.anchor_is_literal) {
+		return false;
+	}
+	const auto *sage = dynamic_cast<const SageLearner *>(model->learner.get());
+	if (sage && sage->layers >= 2) {
+		for (const auto &fk : fks) {
+			if (!FindLoad(to_load, fk.child_table) || !FindLoad(to_load, fk.parent_table) ||
+			    Same(fk.parent_table, stmt.entity_table)) {
+				continue;
+			}
+			for (const auto &up : fks) {
+				if (Same(up.child_table, fk.parent_table) && Same(up.parent_table, stmt.entity_table)) {
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+inline std::vector<PushRule> PrimaryRules(const Statement &stmt, const std::string &table,
+                                          const std::vector<const TableInfo *> &to_load,
+                                          const std::vector<ForeignKey> &fks) {
+	const std::string &e = stmt.entity_table;
+	std::vector<PushRule> rules;
+	for (const auto &fk : fks) {
+		if (Same(fk.child_table, table) && Same(fk.parent_table, e)) {
+			rules.push_back({e, fk.parent_column, fk.child_column});
+		} else if (Same(fk.parent_table, table) && Same(fk.child_table, e)) {
+			rules.push_back({e, fk.child_column, fk.parent_column});
+		}
+	}
+	for (const auto &up : fks) {
+		if (!Same(up.child_table, e) || Same(up.parent_table, e) || !FindLoad(to_load, up.parent_table)) {
+			continue;
+		}
+		for (const auto &fk : fks) {
+			if (Same(fk.parent_table, up.parent_table) && Same(fk.child_table, table) && !Same(table, e)) {
+				rules.push_back({up.parent_table, fk.parent_column, fk.child_column});
+			}
+		}
+	}
+	return rules;
+}
+
+inline std::vector<PushRule> ClockRules(const std::string &table, const std::vector<const TableInfo *> &to_load,
+                                        const std::vector<ForeignKey> &fks) {
+	std::vector<PushRule> rules;
+	for (const auto &fk : fks) {
+		if (Same(fk.parent_table, table) && !Same(fk.child_table, table) && FindLoad(to_load, fk.child_table)) {
+			rules.push_back({fk.child_table, fk.child_column, fk.parent_column});
+		}
+	}
+	return rules;
+}
+
+inline bool BuildRowFilter(const TableInfo &dst, const PushRule &rule, const Frame &src,
+                           const std::vector<uint8_t> *src_rows, size_t max_keys, host::RowFilter &out) {
+	int dc = -1;
+	for (size_t c = 0; c < dst.columns.size(); c++) {
+		if (Same(dst.columns[c], rule.dst_col)) {
+			dc = (int)c;
+			break;
+		}
+	}
+	const int sc = src.Find(rule.src_col);
+	if (dc < 0 || sc < 0) {
+		return false;
+	}
+	const Column &col = src.columns[(size_t)sc];
+	const bool dst_text = dst.types[(size_t)dc] == ColType::CATEGORY;
+	if (dst_text != (col.type == ColType::CATEGORY)) {
+		return false;
+	}
+	out.column = (size_t)dc;
+	out.text = dst_text;
+	std::set<double> nums;
+	std::set<std::string> texts;
+	for (size_t r = 0; r < src.nrows; r++) {
+		if ((src_rows && !(*src_rows)[r]) || !col.valid[r]) {
+			continue;
+		}
+		if (dst_text) {
+			texts.insert(col.dict.values[col.code[r]]);
+		} else {
+			nums.insert(col.num[r]);
+		}
+		if (nums.size() + texts.size() > max_keys) {
+			return false;
+		}
+	}
+	out.numbers.assign(nums.begin(), nums.end());
+	out.texts.assign(texts.begin(), texts.end());
+	return true;
+}
+
+inline void LoadPushedDown(host::Host &h, const Statement &stmt, const std::vector<const TableInfo *> &to_load,
+                           std::map<std::string, std::vector<size_t>> &keep_of, const std::vector<ForeignKey> &fks,
+                           const SessionOptions &opt, std::map<std::string, Frame> &frames) {
+	const TableInfo *et = FindLoad(to_load, stmt.entity_table);
+	if (!et) {
+		return;
+	}
+	const std::string eup = ToUpper(et->name);
+	h.CheckInterrupt();
+	frames[eup] = h.reader().Load(*et, keep_of[eup]);
+	const Frame &entity = frames[eup];
+	std::vector<uint8_t> selected(entity.nrows, 0);
+	size_t nsel = 0;
+	for (size_t r = 0; r < entity.nrows; r++) {
+		if (EvalFilter(stmt.filter.get(), entity, r)) {
+			selected[r] = 1;
+			nsel++;
+		}
+	}
+	if (nsel * 10 > entity.nrows) {
+		return;
+	}
+	std::map<std::string, PushRule> rule_of;
+	for (const TableInfo *t : to_load) {
+		if (t == et) {
+			continue;
+		}
+		std::vector<PushRule> rules = PrimaryRules(stmt, t->name, to_load, fks);
+		const bool special = Same(t->name, stmt.target.target_table);
+		if (rules.empty() && !special) {
+			rules = ClockRules(t->name, to_load, fks);
+		}
+		if (rules.size() == 1) {
+			rule_of[ToUpper(t->name)] = rules[0];
+		}
+	}
+	bool progress = true;
+	while (progress) {
+		progress = false;
+		for (const TableInfo *t : to_load) {
+			const std::string up = ToUpper(t->name);
+			auto rit = rule_of.find(up);
+			if (frames.count(up) || rit == rule_of.end()) {
+				continue;
+			}
+			auto sit = frames.find(ToUpper(rit->second.src));
+			if (sit == frames.end()) {
+				continue;
+			}
+			const std::vector<uint8_t> *rows = Same(rit->second.src, et->name) ? &selected : nullptr;
+			host::RowFilter filter;
+			const bool ok = BuildRowFilter(*t, rit->second, sit->second, rows, opt.pushdown_max_keys, filter);
+			rule_of.erase(rit);
+			if (!ok) {
+				continue;
+			}
+			h.CheckInterrupt();
+			frames[up] = h.reader().LoadWhere(*t, keep_of[up], filter);
+			progress = true;
+		}
+	}
+}
+
 inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *model, const SessionOptions &opt,
                              bool schema_only, std::vector<std::pair<std::string, std::string>> *loaded = nullptr) {
 	std::vector<TableInfo> schema =
@@ -396,7 +577,8 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 
 	const std::string entity_up = ToUpper(stmt.entity_table);
 
-	Database db;
+	std::vector<const TableInfo *> to_load;
+	std::map<std::string, std::vector<size_t>> keep_of;
 	for (const auto &t : schema) {
 		if (t.schema.empty() || !want.count(ToUpper(t.name))) {
 			continue;
@@ -426,10 +608,26 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 				keep.push_back(c);
 			}
 		}
-		h.CheckInterrupt();
-		db.tables.push_back(schema_only ? EmptyFrame(t, keep) : h.reader().Load(t, keep));
+		to_load.push_back(&t);
+		keep_of[ToUpper(t.name)] = std::move(keep);
+	}
+
+	std::map<std::string, Frame> frames;
+	if (!schema_only && PushdownApplies(stmt, model, opt, to_load, all_fks)) {
+		LoadPushedDown(h, stmt, to_load, keep_of, all_fks, opt, frames);
+	}
+	Database db;
+	for (const TableInfo *t : to_load) {
+		const std::string up = ToUpper(t->name);
+		auto it = frames.find(up);
+		if (it != frames.end()) {
+			db.tables.push_back(std::move(it->second));
+		} else {
+			h.CheckInterrupt();
+			db.tables.push_back(schema_only ? EmptyFrame(*t, keep_of[up]) : h.reader().Load(*t, keep_of[up]));
+		}
 		if (loaded) {
-			loaded->emplace_back(t.name, t.schema);
+			loaded->emplace_back(t->name, t->schema);
 		}
 	}
 	for (const auto &t : schema) {
