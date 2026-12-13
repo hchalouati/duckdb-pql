@@ -54,7 +54,7 @@ int main() {
 	std::printf("== rejects\n");
 	Err("TRAIN MODEL m PREDICT COUNT(orders) FOR users AT t", "HORIZON");
 	Err("TRAIN MODEL m PREDICT COUNT(orders) FOR users HORIZON 5 DAYS", "anchor");
-	Err("PREDICT users.x FOR users HORIZON 5 DAYS USING MODEL m", "meaningless");
+	Err("PREDICT users.x FOR users HORIZON 5 DAYS USING MODEL m", "needs AT");
 	Err("PREDICT users.x FOR users", "USING MODEL");
 	Err("TRAIN MODEL m PREDICT COUNT(o) FOR u AT '2024-01-01' HORIZON 5 DAYS", "per-row anchor");
 	Err("PREDICT SUM(orders) FOR u AT t HORIZON 5 DAYS USING MODEL m", "needs a column");

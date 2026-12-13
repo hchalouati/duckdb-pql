@@ -332,6 +332,10 @@ inline bool PushdownApplies(const Statement &stmt, const Model *model, const Ses
 	if (model->spec_stmt.every.present && !stmt.anchor_is_literal) {
 		return false;
 	}
+	// Past labels are read from the other rows of the entity table.
+	if (!model->features.label_hists.empty()) {
+		return false;
+	}
 	const auto *sage = dynamic_cast<const SageLearner *>(model->learner.get());
 	if (sage && sage->layers >= 2) {
 		for (const auto &fk : fks) {

@@ -1332,9 +1332,9 @@ private:
 			                 "taken at or before it and the label strictly after it",
 			                 0);
 		}
-		if (!forecast && st.horizon.present) {
-			throw ParseError("HORIZON is meaningless when predicting an attribute; drop it, or "
-			                 "predict an aggregate such as COUNT(<table>)",
+		if (!forecast && st.horizon.present && st.anchor.name.empty()) {
+			throw ParseError("HORIZON on an attribute says how long after its anchor a row's value is known, "
+			                 "so it needs AT <column>; drop it, or predict an aggregate such as COUNT(<table>)",
 			                 0);
 		}
 		if (st.kind == StmtKind::TRAIN && st.anchor_is_literal) {

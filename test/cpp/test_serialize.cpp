@@ -148,6 +148,19 @@ int main() {
 	                   "TRAIN MODEL s PREDICT SUM(events.amount) FOR users AT ts HORIZON 30 DAYS "
 	                   "SPLIT TEMPORAL VALIDATE FROM '1972-03-11' TEST FROM '1972-06-19' OPTIONS (epochs = 10)",
 	                   "PREDICT SUM(events.amount) FOR users WHERE plan = 'premium' USING MODEL s", true);
+	fails += RoundTrip("gbdt past labels",
+	                   "TRAIN MODEL lh PREDICT events.amount FOR events AT ts HORIZON 30 DAYS "
+	                   "OPTIONS (arch = 'gbdt', trees = 20)",
+	                   "PREDICT events.amount FOR events WHERE user_id = 3 USING MODEL lh", false);
+	{
+		Database db = MakeDb(11);
+		Model m;
+		TrainModel(db, Parse("TRAIN MODEL lh PREDICT events.amount FOR events AT ts HORIZON 30 DAYS OPTIONS (arch = 'gbdt', trees = 20)"), m);
+		if (m.features.label_hists.size() != 1 || m.features.label_hists[0].key != "user_id") {
+			printf("   FAIL gbdt past labels: expected one label history keyed by user_id\n");
+			fails++;
+		}
+	}
 	fails += RoundTrip("mlp attribute",
 	                   "TRAIN MODEL a PREDICT users.churned FOR users EXCLUDE (tenure) OPTIONS (epochs = 10)",
 	                   "PREDICT users.churned FOR users USING MODEL a", false);

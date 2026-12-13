@@ -69,11 +69,12 @@ TRAIN MODEL bad PREDICT SUM(events) FOR users AT ts HORIZON 5 DAYS;
 ----
 <REGEX>:.*needs a column.*
 
-# predicting an attribute with a horizon is a category error
+# on an attribute, HORIZON says when a row's value becomes known, which only
+# means something against an anchor
 statement error
 TRAIN MODEL bad PREDICT users.tenure FOR users HORIZON 5 DAYS;
 ----
-<REGEX>:.*meaningless.*
+<REGEX>:.*needs AT.*
 
 statement error
 PREDICT EXISTS(events) FOR users USING MODEL nope;
@@ -352,6 +353,46 @@ SELECT CAST(feature LIKE 'plan%' AS INTEGER)
 FROM pql_exec('EXPLAIN MODEL by_plan_gbdt') ORDER BY importance DESC LIMIT 1;
 ----
 1
+
+# Each member comes back with a propensity nothing in the schema shows, so
+# only the member's earlier weeks reveal it. HORIZON 7 DAYS says a week's label
+# is known a week after its anchor: the model reads the earlier weeks, and not
+# its own, which would score near 1. Knowing the propensity itself scores 0.83.
+statement ok
+CREATE TABLE member_weeks AS
+  SELECT row_number() OVER () AS id, m.id AS member_id,
+         TIMESTAMP '2024-03-04' + INTERVAL '7 days' * k AS ts,
+         CAST(((m.id * 7919 + k * 104729) * (m.id * 7919 + k * 104729) + k) % 1000 < (m.id % 10) * 100 AS INTEGER) AS came
+  FROM members m, range(40) r(k);
+
+query I
+SELECT CAST(test > 0.75 AND test < 0.9 AS INTEGER)
+FROM pql_exec('TRAIN MODEL by_past PREDICT member_weeks.came FOR member_weeks AT ts HORIZON 7 DAYS USING GRAPH (members) EXCLUDE (id) OPTIONS (arch = ''gbdt'')');
+----
+1
+
+query T
+SELECT feature FROM pql_exec('EXPLAIN MODEL by_past') ORDER BY importance DESC LIMIT 1;
+----
+past came by member_id: mean
+
+query I
+SELECT CAST(test < 0.6 AS INTEGER)
+FROM pql_exec('TRAIN MODEL by_past_none PREDICT member_weeks.came FOR member_weeks AT ts USING GRAPH (members) EXCLUDE (id) OPTIONS (arch = ''gbdt'')');
+----
+1
+
+# PREDICT for two members still reads their other weeks: in the last week the
+# member who came 9 times in 10 ranks above the one who never came
+query I
+SELECT CAST(max(prediction) FILTER (WHERE member_id = 9) > max(prediction) FILTER (WHERE member_id = 10) AS INTEGER)
+FROM pql_exec('PREDICT member_weeks.came FOR member_weeks WHERE ts = ''2024-12-02'' AND member_id >= 9 AND member_id <= 10 USING MODEL by_past') p
+JOIN member_weeks w ON w.id = p.id;
+----
+1
+
+statement ok
+DROP TABLE member_weeks;
 
 # auto fits a fixed set of learners and keeps the one the validation fold
 # prefers: the stored model is that one learner, and it reads the plan rule

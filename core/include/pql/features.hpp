@@ -127,9 +127,21 @@ struct FeatureSpec {
 		std::vector<double> mean_mu, mean_sd;
 		bool instants = false;
 	};
+	// The target's own earlier values for the same parent (the customer a weekly
+	// row points at), read only once known: a row's label covers HORIZON after
+	// its anchor, so another row's label counts from its anchor plus HORIZON on.
+	struct LabelHist {
+		std::string key, label, anchor; // entity columns: grouping key, target, anchor
+		double lag = 0;                 // micros between an anchor and its label being known
+		bool binary = false;
+		double mu = 0, sd = 1;
+		int key_col = -1, label_col = -1, anchor_col = -1;
+	};
 	std::vector<SelfCol> self_cols;
 	std::vector<CatCol> cat_cols;
 	std::vector<LinkAgg> link_aggs;
+	std::vector<LabelHist> label_hists;
+	std::string label_entity; // the table label_hists read, set with them
 	// Where the anchor falls in the week and in the year, as sine and cosine
 	// pairs. The anchor's raw value is deliberately not a feature: it is a
 	// straight line through the training era and a model that leans on it
@@ -209,6 +221,15 @@ struct FeatureSpec {
 				la.mean_cols[m] = c;
 			}
 		}
+		for (auto &h : label_hists) {
+			h.key_col = entity.Find(h.key);
+			h.label_col = entity.Find(h.label);
+			h.anchor_col = entity.Find(h.anchor);
+			if (h.key_col < 0 || h.label_col < 0 || h.anchor_col < 0) {
+				throw std::runtime_error("pql: columns '" + h.key + "', '" + h.label + "' and '" + h.anchor +
+				                         "' of '" + entity.name + "' are needed for this model's past labels");
+			}
+		}
 	}
 
 	// One label per feature group, in the order BuildFeatures emits them, with the
@@ -253,7 +274,24 @@ struct FeatureSpec {
 				}
 			}
 		}
+		for (const auto &h : label_hists) {
+			const std::string name = "past " + h.label + " by " + h.key;
+			out.emplace_back(name + ": none known", 1);
+			out.emplace_back(name + ": count", 1);
+			out.emplace_back(name + ": last", 1);
+			out.emplace_back(name + ": mean", 1);
+			out.emplace_back(name + ": mean of last 3", 1);
+			out.emplace_back(name + ": time since last", 1);
+			if (h.binary) {
+				out.emplace_back(name + ": time since last positive", 1);
+				out.emplace_back(name + ": never positive", 1);
+			}
+		}
 		return out;
+	}
+
+	static int LabelHistWidth(const LabelHist &h) {
+		return 6 + (h.binary ? 2 : 0);
 	}
 
 	// Per window: a count, a within-window recency, the spacing of the events, and
@@ -271,6 +309,9 @@ struct FeatureSpec {
 		}
 		for (auto &la : link_aggs) {
 			width += PerLinkWidth(la);
+		}
+		for (const auto &h : label_hists) {
+			width += LabelHistWidth(h);
 		}
 	}
 };
@@ -401,7 +442,62 @@ struct AggCache {
 		std::vector<uint32_t> pdist;
 	};
 	std::vector<LinkCache> links; // parallel to FeatureSpec::link_aggs
+	// Per label history: the labelled rows of each key in anchor order, with
+	// running sums, so a row's known past is one binary search.
+	struct HistCache {
+		std::vector<uint32_t> group; // per entity row, UINT32_MAX without a key
+		std::vector<uint32_t> off;   // per group: start in t and y
+		std::vector<double> t, y, psum;
+		std::vector<int64_t> lastpos; // per position: the latest positive at or before it, or -1
+	};
+	std::vector<HistCache> hists; // parallel to FeatureSpec::label_hists
 };
+
+inline double GroupKey(const Column &c, size_t r) {
+	return c.type == ColType::CATEGORY ? double(c.code[r]) : c.num[r];
+}
+
+inline AggCache::HistCache BuildHistCache(const Frame &entity, const FeatureSpec::LabelHist &h) {
+	AggCache::HistCache hc;
+	const Column &kc = entity.columns[(size_t)h.key_col];
+	const Column &lc = entity.columns[(size_t)h.label_col];
+	const Column &ac = entity.columns[(size_t)h.anchor_col];
+	hc.group.assign(entity.nrows, UINT32_MAX);
+	std::vector<uint32_t> rows;
+	for (size_t r = 0; r < entity.nrows; r++) {
+		if (kc.valid[r]) {
+			rows.push_back((uint32_t)r);
+		}
+	}
+	auto anchor_of = [&](uint32_t r) {
+		return ac.valid[r] ? ac.num[r] : std::numeric_limits<double>::infinity();
+	};
+	std::sort(rows.begin(), rows.end(), [&](uint32_t a, uint32_t b) {
+		const double ka = GroupKey(kc, a), kb = GroupKey(kc, b);
+		return ka != kb ? ka < kb : anchor_of(a) < anchor_of(b);
+	});
+	hc.psum.push_back(0.0);
+	uint32_t g = UINT32_MAX;
+	for (size_t i = 0; i < rows.size(); i++) {
+		const uint32_t r = rows[i];
+		if (i == 0 || GroupKey(kc, r) != GroupKey(kc, rows[i - 1])) {
+			g = (uint32_t)hc.off.size();
+			hc.off.push_back((uint32_t)hc.t.size());
+		}
+		hc.group[r] = g;
+		if (!lc.valid[r] || !ac.valid[r] || !std::isfinite(lc.num[r])) {
+			continue;
+		}
+		const size_t pos = hc.t.size();
+		hc.t.push_back(ac.num[r]);
+		hc.y.push_back(lc.num[r]);
+		hc.psum.push_back(hc.psum.back() + lc.num[r]);
+		const bool first_in_group = pos == hc.off.back();
+		hc.lastpos.push_back(lc.num[r] > 0.5 ? (int64_t)pos : (first_in_group ? -1 : hc.lastpos[pos - 1]));
+	}
+	hc.off.push_back((uint32_t)hc.t.size());
+	return hc;
+}
 
 inline AggCache BuildAggCache(const Database &db, const FeatureSpec &spec) {
 	AggCache cache;
@@ -473,6 +569,12 @@ inline AggCache BuildAggCache(const Database &db, const FeatureSpec &spec) {
 					pc[base + (i - b) + 1] = cnt;
 				}
 			}
+		}
+	}
+	if (!spec.label_hists.empty()) {
+		const Frame &entity = db.At(spec.label_entity);
+		for (const auto &h : spec.label_hists) {
+			cache.hists.push_back(BuildHistCache(entity, h));
 		}
 	}
 	return cache;
@@ -631,6 +733,43 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
 				out[k++] = inst[j];
 			}
 		}
+	}
+	for (size_t hi = 0; hi < spec.label_hists.size(); hi++) {
+		const FeatureSpec::LabelHist &h = spec.label_hists[hi];
+		const AggCache::HistCache &hc = cache.hists[hi];
+		const size_t width = (size_t)FeatureSpec::LabelHistWidth(h);
+		const uint32_t g = row < hc.group.size() ? hc.group[row] : UINT32_MAX;
+		size_t b = 0, pos = 0;
+		if (g != UINT32_MAX && std::isfinite(anchor)) {
+			b = hc.off[g];
+			const auto first = hc.t.begin() + (std::ptrdiff_t)b, last = hc.t.begin() + (std::ptrdiff_t)hc.off[g + 1];
+			pos = (size_t)(std::upper_bound(first, last, anchor - h.lag) - hc.t.begin());
+		}
+		const size_t n = pos > b ? pos - b : 0;
+		if (n == 0) {
+			out[k] = 1.0f;
+			if (h.binary) {
+				out[k + 7] = 1.0f;
+			}
+			k += width;
+			continue;
+		}
+		auto scaled = [&](double v) { return float(h.binary ? v : (v - h.mu) / h.sd); };
+		const size_t n3 = n < 3 ? n : 3;
+		out[k + 1] = float(std::log1p(double(n)));
+		out[k + 2] = scaled(hc.y[pos - 1]);
+		out[k + 3] = scaled((hc.psum[pos] - hc.psum[b]) / double(n));
+		out[k + 4] = scaled((hc.psum[pos] - hc.psum[pos - n3]) / double(n3));
+		out[k + 5] = float(std::log1p(std::max(0.0, (anchor - hc.t[pos - 1]) / kMicrosPerDay)) * 0.25);
+		if (h.binary) {
+			const int64_t lp = hc.lastpos[pos - 1];
+			if (lp >= 0) {
+				out[k + 6] = float(std::log1p(std::max(0.0, (anchor - hc.t[(size_t)lp]) / kMicrosPerDay)) * 0.25);
+			} else {
+				out[k + 7] = 1.0f;
+			}
+		}
+		k += width;
 	}
 }
 
@@ -1171,6 +1310,54 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 				                         "their labels. Leave it out with USING GRAPH.");
 			}
 			add_link(l, up.parent_table, via_key, &via);
+		}
+	}
+	// Chunked training sees one slice of the entity at a time, so a key's earlier
+	// rows may sit in another slice; it goes without.
+	const bool attribute_target = target_col >= 0 && entity.columns[(size_t)target_col].IsNumeric() &&
+	                              entity.columns[(size_t)target_col].type != ColType::TIMESTAMP;
+	if (stmt.horizon.present && attribute_target && anchor_col >= 0 && !moments &&
+	    entity.columns[(size_t)anchor_col].type == ColType::TIMESTAMP) {
+		const Column &lab = entity.columns[(size_t)target_col];
+		const Column &anc = entity.columns[(size_t)anchor_col];
+		double sum = 0, sq = 0;
+		size_t n = 0;
+		bool binary = true;
+		for (size_t r = 0; r < entity.nrows; r++) {
+			if (!lab.valid[r] || !anc.valid[r] || anc.num[r] > train_cutoff || !std::isfinite(lab.num[r])) {
+				continue;
+			}
+			sum += lab.num[r];
+			sq += lab.num[r] * lab.num[r];
+			n++;
+			binary = binary && (lab.num[r] == 0.0 || lab.num[r] == 1.0);
+		}
+		std::vector<std::string> keys;
+		for (const auto &fk : db.fks) {
+			if (n == 0 || ToUpper(fk.child_table) != ToUpper(entity.name) ||
+			    ToUpper(fk.parent_table) == ToUpper(entity.name)) {
+				continue;
+			}
+			const int kc = entity.Find(fk.child_column);
+			if (kc < 0 || kc == target_col || kc == anchor_col ||
+			    std::find(keys.begin(), keys.end(), ToUpper(fk.child_column)) != keys.end()) {
+				continue;
+			}
+			keys.push_back(ToUpper(fk.child_column));
+			FeatureSpec::LabelHist h;
+			h.key = entity.columns[(size_t)kc].name;
+			h.label = lab.name;
+			h.anchor = anc.name;
+			h.lag = double(stmt.horizon.Micros());
+			h.binary = binary;
+			h.mu = sum / double(n);
+			const double var = n > 1 ? (sq - double(n) * h.mu * h.mu) / double(n - 1) : 0.0;
+			h.sd = var > 1e-18 ? std::sqrt(var) : 1.0;
+			h.key_col = kc;
+			h.label_col = target_col;
+			h.anchor_col = anchor_col;
+			spec.label_hists.push_back(h);
+			spec.label_entity = entity.name;
 		}
 	}
 	spec.ComputeWidth();
