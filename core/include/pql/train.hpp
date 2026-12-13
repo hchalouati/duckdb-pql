@@ -238,7 +238,7 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 		bool have = false;
 		Statement chosen = stmt;
 		Target chosen_target = model.target;
-		for (const Statement &cand : AutoCandidates(stmt, log_allowed)) {
+		for (const Statement &cand : AutoCandidates(stmt, !binary, log_allowed)) {
 			Target t = model.target;
 			if (!binary) {
 				t.log_target = cand.options.Num("LOG_TARGET", 0) > 0.5;
@@ -284,9 +284,11 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 	return rep;
 }
 
-inline std::vector<Statement> AutoCandidates(const Statement &stmt, bool log_allowed) {
+inline std::vector<Statement> AutoCandidates(const Statement &stmt, bool regression, bool log_allowed) {
 	std::vector<Statement> out;
 	const bool try_log = log_allowed && !stmt.options.Has("LOG_TARGET") && stmt.options.Num("AUTO_LOG", 0) > 0.5;
+	// A tight threshold fits the median MAE scores: a wide win on skewed counts, a small loss on centred targets.
+	const bool try_huber = regression && !stmt.options.Has("HUBER") && stmt.options.Num("AUTO_HUBER", 1) > 0.5;
 	auto with = [&](const char *arch, double recency) {
 		Statement s = stmt;
 		s.options.kv["ARCH"].kind = Literal::Kind::STRING;
@@ -296,6 +298,12 @@ inline std::vector<Statement> AutoCandidates(const Statement &stmt, bool log_all
 			s.options.kv["RECENCY"].number = recency;
 		}
 		out.push_back(s);
+		if (try_huber) {
+			Statement tight = s;
+			tight.options.kv["HUBER"].kind = Literal::Kind::NUMBER;
+			tight.options.kv["HUBER"].number = 0.1;
+			out.push_back(tight);
+		}
 		if (try_log) {
 			s.options.kv["LOG_TARGET"].kind = Literal::Kind::NUMBER;
 			s.options.kv["LOG_TARGET"].number = 1;

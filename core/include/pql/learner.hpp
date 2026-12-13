@@ -235,6 +235,6 @@ struct Model {
 
 // The algorithm a statement asks for; defined with the learners, in train.hpp.
 inline std::unique_ptr<Learner> MakeLearner(const Statement &stmt);
-inline std::vector<Statement> AutoCandidates(const Statement &stmt, bool log_allowed);
+inline std::vector<Statement> AutoCandidates(const Statement &stmt, bool regression, bool log_allowed);
 
 } // namespace pql
