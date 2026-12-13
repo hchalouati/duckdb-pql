@@ -301,6 +301,9 @@ struct MlpLearner : Learner {
 				ab3.Step(b3, gb3, lr);
 			}
 			rep.epochs_run = ep + 1;
+			if (va.empty()) {
+				rep.best_iters = ep + 1;
+			}
 			if (cancelled) {
 				cancelled();
 			}
@@ -314,6 +317,7 @@ struct MlpLearner : Learner {
 				// diverged model, and it used to replace the best one.
 				if (std::isnan(m) ? !std::isfinite(best_val) : !(m < best_val)) {
 					best_val = std::isnan(m) ? best_val : m;
+					rep.best_iters = ep + 1;
 					bw1 = w1;
 					bb1 = b1;
 					bw2 = w2;

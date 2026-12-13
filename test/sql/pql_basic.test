@@ -371,6 +371,24 @@ basic	4
 premium	18
 trial	0
 
+# refitting the chosen learner on the training and validation rows keeps the
+# rule, and the validation score it reports is the one the choice was made on
+query I
+SELECT CAST(test < 0.5 AND test < baseline / 10 AND val < 0.5 AS INTEGER)
+FROM pql_exec('TRAIN MODEL by_plan_refit PREDICT COUNT(visits) FOR members AT joined HORIZON 30 DAYS OPTIONS (arch = ''auto'', refit = 1, auto_log = 1)');
+----
+1
+
+query TI
+SELECT m.plan, CAST(round(avg(p.prediction)) AS INTEGER)
+FROM pql_exec('PREDICT COUNT(visits) FOR members USING MODEL by_plan_refit') p
+JOIN members m ON m.id = p.id
+GROUP BY m.plan ORDER BY m.plan;
+----
+basic	4
+premium	18
+trial	0
+
 # recency weighting and a narrower Huber zone still learn the rule
 query I
 SELECT CAST(test < 0.5 AS INTEGER)

@@ -20,6 +20,11 @@ struct TrainChunks {
 	std::function<Dataset(const FeatureSpec &spec, int anchor_col)> collect;
 };
 
+inline void RefitOnValidation(const Database &db, const Frame &entity, const Statement &chosen, Model &model,
+                              const Dataset &ds, const std::vector<size_t> &tr, const std::vector<size_t> &va,
+                              const std::vector<size_t> &te, int anchor_col, int target_col, double train_cutoff,
+                              uint64_t seed, const CancelCheck &cancelled, TrainReport &rep);
+
 inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &model,
                               const CancelCheck &cancelled = CancelCheck(), const TrainChunks *chunks = nullptr) {
 	TrainReport rep;
@@ -196,19 +201,26 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 		}
 	}
 
-	if (!binary) {
+	auto standardize = [&](Target &t) {
 		double sum = 0;
 		for (size_t i : tr) {
-			sum += model.target.Scale(ds.examples[i].label);
+			sum += t.Scale(ds.examples[i].label);
 		}
-		model.target.mean = tr.empty() ? 0 : sum / double(tr.size());
+		t.mean = tr.empty() ? 0 : sum / double(tr.size());
 		double var = 0;
 		for (size_t i : tr) {
-			const double d = model.target.Scale(ds.examples[i].label) - model.target.mean;
+			const double d = t.Scale(ds.examples[i].label) - t.mean;
 			var += d * d;
 		}
 		const double sd = tr.size() > 1 ? std::sqrt(var / double(tr.size() - 1)) : 1.0;
-		model.target.sd = sd > 1e-9 ? sd : 1.0;
+		t.sd = sd > 1e-9 ? sd : 1.0;
+	};
+	bool log_allowed = !binary && !model.target.residual;
+	for (size_t i : tr) {
+		log_allowed = log_allowed && ds.examples[i].label >= 0.0;
+	}
+	if (!binary) {
+		standardize(model.target);
 		if (!tr.empty()) {
 			double lo = std::numeric_limits<double>::infinity(), hi = -lo;
 			for (size_t i : tr) {
@@ -224,11 +236,18 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 	const uint64_t seed = (uint64_t)stmt.options.Num("SEED", 42);
 	if (ToUpper(stmt.options.Str("ARCH", "mlp")) == "AUTO") {
 		bool have = false;
-		for (const Statement &cand : AutoCandidates(stmt)) {
+		Statement chosen = stmt;
+		Target chosen_target = model.target;
+		for (const Statement &cand : AutoCandidates(stmt, log_allowed)) {
+			Target t = model.target;
+			if (!binary) {
+				t.log_target = cand.options.Num("LOG_TARGET", 0) > 0.5;
+				standardize(t);
+			}
 			TrainReport crep = rep;
 			std::unique_ptr<Learner> learner = MakeLearner(cand);
-			const FitContext cctx {db, entity,     cand,       model.features, ds,   tr,           va,
-			                       te, anchor_col, target_col, train_cutoff,   seed, model.target, cancelled};
+			const FitContext cctx {db, entity,     cand,       model.features, ds, tr, va,
+			                       te, anchor_col, target_col, train_cutoff,   seed, t,  cancelled};
 			learner->Fit(cctx, crep);
 			const double v = crep.val_metric;
 			const bool better = !std::isnan(v) && (!have || std::isnan(rep.val_metric) ||
@@ -236,14 +255,21 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 			if (!have || better) {
 				model.learner = std::move(learner);
 				rep = crep;
+				chosen = cand;
+				chosen_target = t;
 				have = true;
 			}
 		}
+		model.target = chosen_target;
+		RefitOnValidation(db, entity, chosen, model, ds, tr, va, te, anchor_col, target_col, train_cutoff, seed,
+		                  cancelled, rep);
 	} else {
 		model.learner = MakeLearner(stmt);
 		const FitContext ctx {db, entity,     stmt,       model.features, ds,   tr,           va,
 		                      te, anchor_col, target_col, train_cutoff,   seed, model.target, cancelled};
 		model.learner->Fit(ctx, rep);
+		RefitOnValidation(db, entity, stmt, model, ds, tr, va, te, anchor_col, target_col, train_cutoff, seed,
+		                  cancelled, rep);
 	}
 	rep.n_train = tr.size();
 	rep.n_val = va.size();
@@ -258,8 +284,9 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 	return rep;
 }
 
-inline std::vector<Statement> AutoCandidates(const Statement &stmt) {
+inline std::vector<Statement> AutoCandidates(const Statement &stmt, bool log_allowed) {
 	std::vector<Statement> out;
+	const bool try_log = log_allowed && !stmt.options.Has("LOG_TARGET") && stmt.options.Num("AUTO_LOG", 0) > 0.5;
 	auto with = [&](const char *arch, double recency) {
 		Statement s = stmt;
 		s.options.kv["ARCH"].kind = Literal::Kind::STRING;
@@ -269,6 +296,11 @@ inline std::vector<Statement> AutoCandidates(const Statement &stmt) {
 			s.options.kv["RECENCY"].number = recency;
 		}
 		out.push_back(s);
+		if (try_log) {
+			s.options.kv["LOG_TARGET"].kind = Literal::Kind::NUMBER;
+			s.options.kv["LOG_TARGET"].number = 1;
+			out.push_back(s);
+		}
 	};
 	with("mlp", 0.0);
 	with("gbdt", 0.0);
@@ -276,6 +308,36 @@ inline std::vector<Statement> AutoCandidates(const Statement &stmt) {
 		with("gbdt", 0.1);
 	}
 	return out;
+}
+
+// The chosen learner refitted on training and validation rows together, for as
+// many epochs or trees as validation kept: the rows nearest the test period
+// carry the most signal under drift. The reported validation metric stays the
+// one the selection saw.
+inline void RefitOnValidation(const Database &db, const Frame &entity, const Statement &chosen, Model &model,
+                              const Dataset &ds, const std::vector<size_t> &tr, const std::vector<size_t> &va,
+                              const std::vector<size_t> &te, int anchor_col, int target_col, double train_cutoff,
+                              uint64_t seed, const CancelCheck &cancelled, TrainReport &rep) {
+	if (chosen.options.Num("REFIT", 0) < 0.5 || va.empty() || rep.best_iters <= 0) {
+		return;
+	}
+	Statement s = chosen;
+	for (const char *key : {"EPOCHS", "TREES"}) {
+		s.options.kv[key].kind = Literal::Kind::NUMBER;
+		s.options.kv[key].number = rep.best_iters;
+	}
+	std::vector<size_t> all = tr;
+	all.insert(all.end(), va.begin(), va.end());
+	const std::vector<size_t> none;
+	TrainReport rrep = rep;
+	std::unique_ptr<Learner> learner = MakeLearner(s);
+	const FitContext ctx {db, entity,     s,          model.features, ds,   all,          none,
+	                      te, anchor_col, target_col, train_cutoff,   seed, model.target, cancelled};
+	learner->Fit(ctx, rrep);
+	model.learner = std::move(learner);
+	rrep.val_metric = rep.val_metric;
+	rrep.best_iters = rep.best_iters;
+	rep = rrep;
 }
 
 inline std::unique_ptr<Learner> MakeLearner(const Statement &stmt) {

@@ -72,6 +72,7 @@ struct TrainReport {
 	double pr_auc = std::numeric_limits<double>::quiet_NaN(); // classification only
 	std::string metric_name = "auroc";
 	int epochs_run = 0;
+	int best_iters = 0; // epochs or trees kept, the length a refit on more rows reuses
 	int width = 0;
 };
 
@@ -234,6 +235,6 @@ struct Model {
 
 // The algorithm a statement asks for; defined with the learners, in train.hpp.
 inline std::unique_ptr<Learner> MakeLearner(const Statement &stmt);
-inline std::vector<Statement> AutoCandidates(const Statement &stmt);
+inline std::vector<Statement> AutoCandidates(const Statement &stmt, bool log_allowed);
 
 } // namespace pql

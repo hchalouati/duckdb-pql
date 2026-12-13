@@ -345,6 +345,7 @@ struct GbdtLearner : Learner {
 				break;
 			}
 		}
+		rep.best_iters = (int)best_trees;
 		if (std::isfinite(best_val) && best_trees < roots.size()) {
 			nodes.resize((size_t)roots[best_trees]);
 			roots.resize(best_trees);
