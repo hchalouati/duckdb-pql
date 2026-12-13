@@ -3,6 +3,8 @@
 
 #include "pql/learner.hpp"
 
+#include <random>
+
 namespace pql {
 
 struct GbdtLearner : Learner {
@@ -87,8 +89,16 @@ struct GbdtLearner : Learner {
 		const double lr = stmt.options.Num("LR", 0.05);
 		const double lambda = 1.0;
 		const int patience = 50;
+		const double subsample = stmt.options.Num("SUBSAMPLE", 0.8);
+		const double colsample = stmt.options.Num("COLSAMPLE", 0.5);
+		const double huber = stmt.options.Num("HUBER", 1.0);
+		const std::vector<float> weight = RecencyWeights(ds, tr, stmt.options.Num("RECENCY", 0.0));
 		const size_t n = tr.size();
-		const size_t min_leaf = std::max<size_t>(5, std::min<size_t>(100, n / 100));
+		const size_t min_leaf = stmt.options.Has("MIN_LEAF") ? (size_t)stmt.options.Num("MIN_LEAF", 20)
+		                                                     : std::max<size_t>(5, std::min<size_t>(100, n / 100));
+		std::mt19937_64 rng(ctx.seed);
+		auto uniform = [&rng]() { return double(rng() >> 11) * (1.0 / 9007199254740992.0); };
+		std::vector<uint8_t> use_feature((size_t)width, 1);
 		rep.width = width;
 		nodes.clear();
 		roots.clear();
@@ -173,7 +183,7 @@ struct GbdtLearner : Learner {
 			const double parent = lf.g * lf.g / (lf.h + lambda);
 			for (int f = 0; f < width; f++) {
 				const size_t nb = cuts[(size_t)f].size();
-				if (nb == 0) {
+				if (nb == 0 || !use_feature[(size_t)f]) {
 					continue;
 				}
 				const Bin *hb = &lf.hist[(size_t)f * 256];
@@ -211,14 +221,29 @@ struct GbdtLearner : Learner {
 			for (size_t i = 0; i < n; i++) {
 				if (binary) {
 					const double p = 1.0 / (1.0 + std::exp(-F[i]));
-					g[i] = (float)(p - y[i]);
-					h[i] = (float)std::max(p * (1.0 - p), 1e-6);
+					g[i] = (float)((p - y[i]) * weight[tr[i]]);
+					h[i] = (float)(std::max(p * (1.0 - p), 1e-6) * weight[tr[i]]);
 				} else {
 					const double d = F[i] - y[i];
-					g[i] = (float)(d > 1.0 ? 1.0 : (d < -1.0 ? -1.0 : d));
-					h[i] = 1.0f;
+					g[i] = (float)((d > huber ? huber : (d < -huber ? -huber : d)) * weight[tr[i]]);
+					h[i] = weight[tr[i]];
 				}
-				idx[i] = (uint32_t)i;
+			}
+			size_t sampled = 0;
+			for (size_t i = 0; i < n; i++) {
+				if (subsample >= 1.0 || uniform() < subsample) {
+					idx[sampled++] = (uint32_t)i;
+				}
+			}
+			if (colsample < 1.0) {
+				bool any = false;
+				for (int f = 0; f < width; f++) {
+					use_feature[(size_t)f] = uniform() < colsample ? 1 : 0;
+					any = any || use_feature[(size_t)f];
+				}
+				if (!any) {
+					use_feature[(size_t)(rng() % (uint64_t)width)] = 1;
+				}
 			}
 			const int32_t root = (int32_t)nodes.size();
 			nodes.push_back(Node());
@@ -226,11 +251,11 @@ struct GbdtLearner : Learner {
 			std::vector<Leaf> leaves(1);
 			Leaf &r0 = leaves[0];
 			r0.begin = 0;
-			r0.end = n;
+			r0.end = sampled;
 			r0.node = root;
-			for (size_t i = 0; i < n; i++) {
-				r0.g += g[i];
-				r0.h += h[i];
+			for (size_t k = 0; k < sampled; k++) {
+				r0.g += g[idx[k]];
+				r0.h += h[idx[k]];
 			}
 			build_hist(r0);
 			find_split(r0);
@@ -290,8 +315,15 @@ struct GbdtLearner : Learner {
 			for (Leaf &lf : leaves) {
 				const float v = (float)(-lf.g / (lf.h + lambda) * lr);
 				nodes[(size_t)lf.node].value = v;
-				for (size_t k = lf.begin; k < lf.end; k++) {
-					F[idx[k]] += v;
+				if (sampled == n) {
+					for (size_t k = lf.begin; k < lf.end; k++) {
+						F[idx[k]] += v;
+					}
+				}
+			}
+			if (sampled < n) {
+				for (size_t i = 0; i < n; i++) {
+					F[i] += TreeValue(root, ds.Row(tr[i]));
 				}
 			}
 			rep.epochs_run = t + 1;

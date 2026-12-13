@@ -98,6 +98,11 @@ TRAIN MODEL m PREDICT COUNT(orders) FOR customers AT last_seen HORIZON 30 DAYS O
 <REGEX>:.*LEAVES must be between 2 and 4096.*
 
 statement error
+TRAIN MODEL m PREDICT COUNT(orders) FOR customers AT last_seen HORIZON 30 DAYS OPTIONS (recency = -1);
+----
+<REGEX>:.*RECENCY must be between 0 and 10.*
+
+statement error
 SELECT * FROM pql_exec('');
 ----
 <REGEX>:.*PQL.*

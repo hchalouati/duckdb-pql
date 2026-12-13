@@ -212,10 +212,29 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 	}
 
 	const uint64_t seed = (uint64_t)stmt.options.Num("SEED", 42);
-	model.learner = MakeLearner(stmt);
-	const FitContext ctx {db, entity,     stmt,       model.features, ds,   tr,           va,
-	                      te, anchor_col, target_col, train_cutoff,   seed, model.target, cancelled};
-	model.learner->Fit(ctx, rep);
+	if (ToUpper(stmt.options.Str("ARCH", "mlp")) == "AUTO") {
+		bool have = false;
+		for (const Statement &cand : AutoCandidates(stmt)) {
+			TrainReport crep = rep;
+			std::unique_ptr<Learner> learner = MakeLearner(cand);
+			const FitContext cctx {db, entity,     cand,       model.features, ds,   tr,           va,
+			                       te, anchor_col, target_col, train_cutoff,   seed, model.target, cancelled};
+			learner->Fit(cctx, crep);
+			const double v = crep.val_metric;
+			const bool better = !std::isnan(v) && (!have || std::isnan(rep.val_metric) ||
+			                                       (binary ? v > rep.val_metric : v < rep.val_metric));
+			if (!have || better) {
+				model.learner = std::move(learner);
+				rep = crep;
+				have = true;
+			}
+		}
+	} else {
+		model.learner = MakeLearner(stmt);
+		const FitContext ctx {db, entity,     stmt,       model.features, ds,   tr,           va,
+		                      te, anchor_col, target_col, train_cutoff,   seed, model.target, cancelled};
+		model.learner->Fit(ctx, rep);
+	}
 	rep.n_train = tr.size();
 	rep.n_val = va.size();
 	rep.n_test = te.size();
@@ -227,6 +246,26 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 		}
 	}
 	return rep;
+}
+
+inline std::vector<Statement> AutoCandidates(const Statement &stmt) {
+	std::vector<Statement> out;
+	auto with = [&](const char *arch, double recency) {
+		Statement s = stmt;
+		s.options.kv["ARCH"].kind = Literal::Kind::STRING;
+		s.options.kv["ARCH"].text = arch;
+		if (!stmt.options.Has("RECENCY")) {
+			s.options.kv["RECENCY"].kind = Literal::Kind::NUMBER;
+			s.options.kv["RECENCY"].number = recency;
+		}
+		out.push_back(s);
+	};
+	with("mlp", 0.0);
+	with("gbdt", 0.0);
+	if (!stmt.options.Has("RECENCY")) {
+		with("gbdt", 0.1);
+	}
+	return out;
 }
 
 inline std::unique_ptr<Learner> MakeLearner(const Statement &stmt) {

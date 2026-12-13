@@ -140,6 +140,10 @@ int main() {
 	                   "TRAIN MODEL gs PREDICT SUM(events.amount) FOR users AT ts HORIZON 30 DAYS "
 	                   "SPLIT TEMPORAL VALIDATE FROM '1972-03-11' TEST FROM '1972-06-19' OPTIONS (arch = 'gbdt')",
 	                   "PREDICT SUM(events.amount) FOR users WHERE plan = 'premium' USING MODEL gs", true);
+	fails += RoundTrip("auto sum with split",
+	                   "TRAIN MODEL au PREDICT SUM(events.amount) FOR users AT ts HORIZON 30 DAYS "
+	                   "SPLIT TEMPORAL VALIDATE FROM '1972-03-11' TEST FROM '1972-06-19' OPTIONS (arch = 'auto', epochs = 10)",
+	                   "PREDICT SUM(events.amount) FOR users USING MODEL au", true);
 	fails += RoundTrip("mlp sum with split",
 	                   "TRAIN MODEL s PREDICT SUM(events.amount) FOR users AT ts HORIZON 30 DAYS "
 	                   "SPLIT TEMPORAL VALIDATE FROM '1972-03-11' TEST FROM '1972-06-19' OPTIONS (epochs = 10)",

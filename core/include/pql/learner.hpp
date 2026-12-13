@@ -119,6 +119,34 @@ struct Learner {
 };
 
 // The validation metric an epoch earns: AUROC, or -MAE so that higher is better.
+// Indexed by example, filled for the training fold only, mean 1 over it.
+inline std::vector<float> RecencyWeights(const Dataset &ds, const std::vector<size_t> &train, double half_life_share) {
+	std::vector<float> w(ds.examples.size(), 1.0f);
+	if (half_life_share <= 0.0 || train.empty()) {
+		return w;
+	}
+	double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+	for (size_t i : train) {
+		lo = std::min(lo, ds.examples[i].anchor);
+		hi = std::max(hi, ds.examples[i].anchor);
+	}
+	const double half_life = (hi - lo) * half_life_share;
+	if (!(half_life > 0.0)) {
+		return w;
+	}
+	double sum = 0.0;
+	for (size_t i : train) {
+		const double v = std::exp2(-(hi - ds.examples[i].anchor) / half_life);
+		w[i] = (float)v;
+		sum += v;
+	}
+	const double scale = double(train.size()) / sum;
+	for (size_t i : train) {
+		w[i] = (float)(w[i] * scale);
+	}
+	return w;
+}
+
 inline double FoldMetric(const Dataset &ds, const std::vector<size_t> &fold, const std::vector<double> &scores,
                          const Target &t) {
 	if (t.classification) {
@@ -203,5 +231,6 @@ struct Model {
 
 // The algorithm a statement asks for; defined with the learners, in train.hpp.
 inline std::unique_ptr<Learner> MakeLearner(const Statement &stmt);
+inline std::vector<Statement> AutoCandidates(const Statement &stmt);
 
 } // namespace pql

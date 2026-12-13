@@ -105,6 +105,9 @@ struct MlpLearner : Learner {
 		const int epochs = (int)stmt.options.Num("EPOCHS", 60);
 		const double lr = stmt.options.Num("LR", 0.01);
 		const double wd = stmt.options.Num("L2", 0.0);
+		const double huber = stmt.options.Num("HUBER", 1.0);
+		const std::vector<float> weight = RecencyWeights(ds, ctx.train, stmt.options.Num("RECENCY", 0.0));
+		float *WB = nullptr;
 		const uint64_t seed = ctx.seed;
 		const int width = ctx.features.width;
 		Init(width, (int)stmt.options.Num("HIDDEN", 64), seed);
@@ -145,6 +148,7 @@ struct MlpLearner : Learner {
 			DH1 = a.Zeroed<float>(bh);
 			DO = a.Zeroed<float>(batch);
 			YB = a.Zeroed<float>(batch);
+			WB = a.Zeroed<float>(batch);
 			OB = a.Zeroed<float>(batch);
 			gw1 = a.Zeroed<float>(n_w1);
 			gb1 = a.Zeroed<float>((size_t)hidden);
@@ -191,6 +195,7 @@ struct MlpLearner : Learner {
 					const float *xv = ds.Row(tr[bstart + (size_t)i]);
 					std::memcpy(X + (size_t)i * (size_t)width, xv, sizeof(float) * (size_t)width);
 					YB[(size_t)i] = (float)ds.examples[tr[bstart + (size_t)i]].label;
+					WB[(size_t)i] = weight[tr[bstart + (size_t)i]];
 				}
 				MatMulNT(X, w1.data(), b1.data(), H1, B, width, hidden, true);
 				MatMulNT(H1, w2.data(), b2.data(), H2, B, hidden, hidden, true);
@@ -200,14 +205,14 @@ struct MlpLearner : Learner {
 					const double o = OB[(size_t)i];
 					double y = YB[(size_t)i];
 					if (binary) {
-						DO[(size_t)i] = float(1.0 / (1.0 + std::exp(-o)) - y);
+						DO[(size_t)i] = float((1.0 / (1.0 + std::exp(-o)) - y) * WB[(size_t)i]);
 					} else {
 						y = ctx.target.Encode(y);
 						// Huber, not squared: the reported metric is MAE, which is the
 						// conditional median, and squared loss fits the mean. On skewed
 						// counts those differ a lot.
 						const double d = o - y;
-						DO[(size_t)i] = float(d > 1.0 ? 1.0 : (d < -1.0 ? -1.0 : d));
+						DO[(size_t)i] = float((d > huber ? huber : (d < -huber ? -huber : d)) * WB[(size_t)i]);
 					}
 				}
 

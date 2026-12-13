@@ -353,6 +353,31 @@ FROM pql_exec('EXPLAIN MODEL by_plan_gbdt') ORDER BY importance DESC LIMIT 1;
 ----
 1
 
+# auto fits a fixed set of learners and keeps the one the validation fold
+# prefers: the stored model is that one learner, and it reads the plan rule
+query I
+SELECT CAST(test < 0.5 AND test < baseline / 10 AS INTEGER)
+FROM pql_exec('TRAIN MODEL by_plan_auto PREDICT COUNT(visits) FOR members AT joined HORIZON 30 DAYS OPTIONS (arch = ''auto'')');
+----
+1
+
+query TI
+SELECT m.plan, CAST(round(avg(p.prediction)) AS INTEGER)
+FROM pql_exec('PREDICT COUNT(visits) FOR members USING MODEL by_plan_auto') p
+JOIN members m ON m.id = p.id
+GROUP BY m.plan ORDER BY m.plan;
+----
+basic	4
+premium	18
+trial	0
+
+# recency weighting and a narrower Huber zone still learn the rule
+query I
+SELECT CAST(test < 0.5 AS INTEGER)
+FROM pql_exec('TRAIN MODEL by_plan_recent PREDICT COUNT(visits) FOR members AT joined HORIZON 30 DAYS OPTIONS (arch = ''gbdt'', recency = 0.2, huber = 0.3)');
+----
+1
+
 # a binary target is boosted on the log-loss and reads back as a probability
 statement ok
 TRAIN MODEL by_plan_gbdt_bin PREDICT EXISTS(visits) FOR members AT joined HORIZON 30 DAYS

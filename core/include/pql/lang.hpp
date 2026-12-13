@@ -482,7 +482,7 @@ struct Interval {
 
 // The learning algorithms, by the name ARCH takes; each is one header behind
 // the Learner interface, and MakeLearner picks it.
-static const char *const kArchNames[] = {"MLP", "SAGE", "GBDT"};
+static const char *const kArchNames[] = {"MLP", "SAGE", "GBDT", "AUTO"};
 inline bool IsKnownArch(const std::string &upper) {
 	for (const char *a : kArchNames) {
 		if (upper == a) {
@@ -518,7 +518,7 @@ struct Options {
 	// most common way to waste an afternoon.
 	static bool Known(const std::string &k) {
 		static const char *ok[] = {"EPOCHS", "HIDDEN",         "LR", "BATCH",      "SEED", "MEAN_COLS", "ARCH",
-		                           "LAYERS", "MAX_CATEGORIES", "L2", "LOG_TARGET", "TREES", "LEAVES", nullptr};
+		                           "LAYERS", "MAX_CATEGORIES", "L2", "LOG_TARGET", "TREES", "LEAVES", "SUBSAMPLE", "COLSAMPLE", "MIN_LEAF", "HUBER", "RECENCY", nullptr};
 		for (int i = 0; ok[i]; i++) {
 			if (k == ok[i]) {
 				return true;
@@ -527,7 +527,7 @@ struct Options {
 		return false;
 	}
 	static std::string KnownList() {
-		return "EPOCHS, HIDDEN, LR, BATCH, SEED, MEAN_COLS, ARCH, LAYERS, MAX_CATEGORIES, L2, LOG_TARGET, TREES, LEAVES";
+		return "EPOCHS, HIDDEN, LR, BATCH, SEED, MEAN_COLS, ARCH, LAYERS, MAX_CATEGORIES, L2, LOG_TARGET, TREES, LEAVES, SUBSAMPLE, COLSAMPLE, MIN_LEAF, HUBER, RECENCY";
 	}
 
 	double Num(const std::string &k, double dflt) const {
@@ -1257,7 +1257,7 @@ private:
 		if (st.options.Has("ARCH")) {
 			const std::string a = ToUpper(st.options.Str("ARCH", "mlp"));
 			if (!IsKnownArch(a)) {
-				throw ParseError("ARCH must be 'mlp', 'sage' or 'gbdt'", 0);
+				throw ParseError("ARCH must be 'mlp', 'sage', 'gbdt' or 'auto'", 0);
 			}
 		}
 		static const Bound bounds[] = {{"EPOCHS", 1, 100000},
@@ -1271,6 +1271,11 @@ private:
 		                               {"LOG_TARGET", 0, 1},
 		                               {"TREES", 1, 100000},
 		                               {"LEAVES", 2, 4096},
+		                               {"SUBSAMPLE", 0.01, 1.0},
+		                               {"COLSAMPLE", 0.01, 1.0},
+		                               {"MIN_LEAF", 1, 1000000},
+		                               {"HUBER", 0.001, 100.0},
+		                               {"RECENCY", 0.0, 10.0},
 		                               {nullptr, 0, 0}};
 		for (int i = 0; bounds[i].key; i++) {
 			if (!st.options.Has(bounds[i].key)) {
