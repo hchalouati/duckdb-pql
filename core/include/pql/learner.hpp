@@ -22,6 +22,8 @@ struct Target {
 	bool nonnegative = false; // counts and sums of non-negative columns
 	bool log_target = false;  // fitted on log1p(label), read back with expm1
 	double mean = 0, sd = 1;  // regression targets are standardized
+	double lo = -std::numeric_limits<double>::infinity();
+	double hi = std::numeric_limits<double>::infinity();
 
 	// The label as the learner sees it: on the log scale when asked, then standardized.
 	double Scale(double y) const {
@@ -45,6 +47,7 @@ struct Target {
 			if (nonnegative && v < 0.0) {
 				v = 0.0; // a negative count is not a number anyone can use
 			}
+			v = v < lo ? lo : (v > hi ? hi : v);
 		}
 		return v;
 	}

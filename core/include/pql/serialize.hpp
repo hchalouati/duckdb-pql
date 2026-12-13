@@ -4,7 +4,7 @@
 
 namespace pql {
 
-static const uint32_t kArtifactFormat = 4;
+static const uint32_t kArtifactFormat = 5;
 static const char kArtifactMagic[4] = {'P', 'Q', 'L', 'M'};
 
 class ArtifactWriter {
@@ -507,6 +507,8 @@ inline std::string SerializeModel(const Model &m) {
 	w.Bool(m.target.log_target);
 	w.F64(m.target.mean);
 	w.F64(m.target.sd);
+	w.F64(m.target.lo);
+	w.F64(m.target.hi);
 	const std::string arch = m.learner ? m.learner->Arch() : "";
 	w.Str(arch);
 	if (arch == "mlp") {
@@ -568,6 +570,8 @@ inline Model DeserializeModel(const std::string &bytes) {
 	m.target.log_target = r.Bool();
 	m.target.mean = r.F64();
 	m.target.sd = r.F64();
+	m.target.lo = r.F64();
+	m.target.hi = r.F64();
 	const std::string arch = r.Str();
 	if (arch == "mlp") {
 		m.learner = artifact::ReadMlp(r);

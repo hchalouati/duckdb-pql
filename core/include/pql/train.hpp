@@ -209,6 +209,16 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 		}
 		const double sd = tr.size() > 1 ? std::sqrt(var / double(tr.size() - 1)) : 1.0;
 		model.target.sd = sd > 1e-9 ? sd : 1.0;
+		if (!tr.empty()) {
+			double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+			for (size_t i : tr) {
+				const double truth = model.target.Truth(ds.examples[i]);
+				lo = std::min(lo, truth);
+				hi = std::max(hi, truth);
+			}
+			model.target.lo = lo;
+			model.target.hi = hi;
+		}
 	}
 
 	const uint64_t seed = (uint64_t)stmt.options.Num("SEED", 42);

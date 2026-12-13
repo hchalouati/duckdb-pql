@@ -350,12 +350,12 @@ SELECT measure, round(value, 2), round(bound, 2) FROM pql_exec($$
     MAXIMIZE SUM(prediction) SUBJECT TO COUNT(*) PER crew <= 1 USING MODEL job_margin$$)
 WHERE measure = 'objective' OR measure LIKE 'crew = %';
 ----
-objective	1424.12	1424.12
-crew = 'A'	0.00	NULL
+objective	1438.68	1438.68
+crew = 'A'	1.00	NULL
 crew = 'B'	1.00	NULL
 crew = 'C'	1.00	NULL
 crew = 'D'	1.00	NULL
-crew = 'none'	3.00	NULL
+crew = 'none'	2.00	NULL
 
 # What ASSIGN refuses.
 statement error
