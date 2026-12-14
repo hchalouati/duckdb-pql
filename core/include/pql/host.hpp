@@ -80,6 +80,9 @@ struct Host {
 	virtual ModelStore &models() = 0;
 	virtual void CheckInterrupt() {
 	}
+	virtual int Threads() {
+		return 0;
+	}
 	virtual bool ParseTimestamp(const std::string &text, double &unix_micros) = 0;
 };
 

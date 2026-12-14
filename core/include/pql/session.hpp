@@ -1667,6 +1667,7 @@ private:
 
 inline void Execute(const std::string &query, host::Host &h, host::ResultSink &sink,
                     const SessionOptions &opt = SessionOptions()) {
+	SetThreads(h.Threads());
 	session::Runner(h, opt).Execute(query, sink);
 }
 

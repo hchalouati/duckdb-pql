@@ -12,6 +12,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -122,6 +123,9 @@ public:
 		if (context_.IsInterrupted()) {
 			throw InterruptException();
 		}
+	}
+	int Threads() override {
+		return (int)TaskScheduler::GetScheduler(context_).NumberOfThreads();
 	}
 
 	bool ParseTimestamp(const std::string &text, double &micros_out) override {
