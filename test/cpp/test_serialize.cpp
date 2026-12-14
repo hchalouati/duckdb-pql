@@ -151,7 +151,7 @@ static int SameAcrossThreads(const char *label, const char *train, size_t n_user
 int main() {
 	int fails = 0;
 	printf("== threads: the same model whatever the thread count\n");
-	fails += SameAcrossThreads("gbdt past labels", "TRAIN MODEL t1 PREDICT events.amount FOR events AT ts HORIZON 30 DAYS OPTIONS (arch = 'gbdt', trees = 30)", 6000);
+	fails += SameAcrossThreads("gbdt past labels", "TRAIN MODEL t1 PREDICT events.amount FOR events AT ts HORIZON 30 DAYS OPTIONS (arch = 'gbdt', trees = 30)", 30000);
 	fails += SameAcrossThreads("auto exists", "TRAIN MODEL t2 PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS OPTIONS (arch = 'auto', epochs = 5, trees = 30)", 6000);
 	printf("== round trip: predictions bit-identical after serialize/deserialize\n");
 	fails += RoundTrip("mlp forecast",

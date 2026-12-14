@@ -142,6 +142,21 @@ struct GbdtLearner : Learner {
 			}
 		});
 
+		// A bin stands for its value only when no value is NaN: a NaN bins low but a tree sends it right.
+		std::atomic<bool> any_nan {false};
+		ParallelFor(n, 16384, [&](size_t i0, size_t i1) {
+			for (size_t i = i0; i < i1 && !any_nan.load(std::memory_order_relaxed); i++) {
+				const float *x = ds.Row(tr[i]);
+				for (int f = 0; f < width; f++) {
+					if (std::isnan(x[f])) {
+						any_nan.store(true, std::memory_order_relaxed);
+						break;
+					}
+				}
+			}
+		});
+		const bool rows_have_nan = any_nan.load();
+		std::vector<uint8_t> node_bin;
 		std::vector<float> y(n);
 		double ysum = 0;
 		for (size_t i = 0; i < n; i++) {
@@ -161,25 +176,104 @@ struct GbdtLearner : Learner {
 		std::vector<uint32_t> idx(n);
 		std::vector<double> scores;
 
-		// Split by feature, not by row: each bin still sums its rows in the serial order, so any thread count gives the same trees.
+		const size_t hist_size = (size_t)width * 256;
+		const size_t max_blocks =
+		    std::max<size_t>(1, std::min<size_t>(64, (size_t(256) << 20) / (hist_size * sizeof(Bin))));
+		std::vector<Bin> partial;
+		std::vector<uint32_t> active;
+		auto accumulate = [&](Bin *hb, size_t k0, size_t k1) {
+			const uint32_t *act = active.data();
+			const size_t na = active.size();
+			for (size_t k = k0; k < k1; k++) {
+				const uint32_t i = idx[k];
+				const uint8_t *b = &bins[(size_t)i * (size_t)width];
+				const double gi = g[i], hi = h[i];
+				for (size_t a = 0; a < na; a++) {
+					const uint32_t f = act[a];
+					Bin &bb = hb[(size_t)f * 256 + b[f]];
+					bb.g += gi;
+					bb.h += hi;
+					bb.c++;
+				}
+			}
+		};
+		// Blocks are cut by row count alone and summed in block order, so the trees do not depend on the thread count.
 		auto build_hist = [&](Leaf &lf) {
-			lf.hist.assign((size_t)width * 256, Bin());
-			Bin *hb = lf.hist.data();
+			lf.hist.assign(hist_size, Bin());
 			const size_t rows = lf.end - lf.begin;
-			const size_t feature_grain = rows * (size_t)width >= (size_t(1) << 18) ? 4 : (size_t)width;
-			ParallelFor((size_t)width, feature_grain, [&](size_t f0, size_t f1) {
-				for (size_t k = lf.begin; k < lf.end; k++) {
-					const uint32_t i = idx[k];
-					const uint8_t *b = &bins[(size_t)i * (size_t)width];
-					const double gi = g[i], hi = h[i];
-					for (size_t f = f0; f < f1; f++) {
-						Bin &bb = hb[f * 256 + b[f]];
-						bb.g += gi;
-						bb.h += hi;
-						bb.c++;
+			const size_t blocks = std::min(max_blocks, (rows + 16383) / 16384);
+			if (blocks <= 1) {
+				accumulate(lf.hist.data(), lf.begin, lf.end);
+				return;
+			}
+			partial.resize(blocks * hist_size);
+			ParallelFor(blocks, 1, [&](size_t b0, size_t b1) {
+				for (size_t blk = b0; blk < b1; blk++) {
+					Bin *hb = &partial[blk * hist_size];
+					std::fill(hb, hb + hist_size, Bin());
+					accumulate(hb, lf.begin + rows * blk / blocks, lf.begin + rows * (blk + 1) / blocks);
+				}
+			});
+			ParallelFor(hist_size, 4096, [&](size_t j0, size_t j1) {
+				for (size_t j = j0; j < j1; j++) {
+					Bin sum;
+					for (size_t blk = 0; blk < blocks; blk++) {
+						const Bin &pb = partial[blk * hist_size + j];
+						sum.g += pb.g;
+						sum.h += pb.h;
+						sum.c += pb.c;
+					}
+					lf.hist[j] = sum;
+				}
+			});
+		};
+		std::vector<uint32_t> idx_tmp(n);
+		auto partition = [&](size_t begin, size_t end, int f, uint8_t b) {
+			const size_t rows = end - begin;
+			const size_t blocks = std::max<size_t>(1, std::min<size_t>(256, rows / 65536));
+			if (blocks <= 1) {
+				return (size_t)(std::stable_partition(idx.data() + begin, idx.data() + end,
+				                                      [&](uint32_t i) {
+					                                      return bins[(size_t)i * (size_t)width + (size_t)f] <= b;
+				                                      }) -
+				                idx.data());
+			}
+			std::vector<size_t> lefts(blocks), left_at(blocks), right_at(blocks);
+			ParallelFor(blocks, 1, [&](size_t b0, size_t b1) {
+				for (size_t blk = b0; blk < b1; blk++) {
+					size_t c = 0;
+					for (size_t k = begin + rows * blk / blocks; k < begin + rows * (blk + 1) / blocks; k++) {
+						c += bins[(size_t)idx[k] * (size_t)width + (size_t)f] <= b;
+					}
+					lefts[blk] = c;
+				}
+			});
+			size_t total_left = 0;
+			for (size_t blk = 0; blk < blocks; blk++) {
+				left_at[blk] = begin + total_left;
+				total_left += lefts[blk];
+			}
+			size_t right_seen = 0;
+			for (size_t blk = 0; blk < blocks; blk++) {
+				right_at[blk] = begin + total_left + right_seen;
+				right_seen += rows * (blk + 1) / blocks - rows * blk / blocks - lefts[blk];
+			}
+			ParallelFor(blocks, 1, [&](size_t b0, size_t b1) {
+				for (size_t blk = b0; blk < b1; blk++) {
+					size_t l = left_at[blk], r = right_at[blk];
+					for (size_t k = begin + rows * blk / blocks; k < begin + rows * (blk + 1) / blocks; k++) {
+						const uint32_t i = idx[k];
+						if (bins[(size_t)i * (size_t)width + (size_t)f] <= b) {
+							idx_tmp[l++] = i;
+						} else {
+							idx_tmp[r++] = i;
+						}
 					}
 				}
 			});
+			std::copy(idx_tmp.begin() + (std::ptrdiff_t)begin, idx_tmp.begin() + (std::ptrdiff_t)end,
+			          idx.begin() + (std::ptrdiff_t)begin);
+			return begin + total_left;
 		};
 		std::vector<Split> per_feature((size_t)width);
 		auto find_split = [&](Leaf &lf) {
@@ -264,8 +358,16 @@ struct GbdtLearner : Learner {
 					use_feature[(size_t)(rng() % (uint64_t)width)] = 1;
 				}
 			}
+			// Only these histograms are ever read: find_split skips the rest.
+			active.clear();
+			for (int f = 0; f < width; f++) {
+				if (use_feature[(size_t)f] && !cuts[(size_t)f].empty()) {
+					active.push_back((uint32_t)f);
+				}
+			}
 			const int32_t root = (int32_t)nodes.size();
 			nodes.push_back(Node());
+			node_bin.resize(nodes.size());
 			roots.push_back(root);
 			std::vector<Leaf> leaves(1);
 			Leaf &r0 = leaves[0];
@@ -294,23 +396,23 @@ struct GbdtLearner : Learner {
 				Leaf parent = std::move(leaves[(size_t)pick]);
 				const int f = parent.best.feature;
 				const int b = parent.best.bin;
-				uint32_t *mid = std::stable_partition(
-				    idx.data() + parent.begin, idx.data() + parent.end,
-				    [&](uint32_t i) { return bins[(size_t)i * (size_t)width + (size_t)f] <= (uint8_t)b; });
+				const size_t mid = partition(parent.begin, parent.end, f, (uint8_t)b);
 				Leaf left, right;
 				left.begin = parent.begin;
-				left.end = (size_t)(mid - idx.data());
+				left.end = mid;
 				right.begin = left.end;
 				right.end = parent.end;
 				Node &pn = nodes[(size_t)parent.node];
 				pn.feature = f;
 				pn.threshold = cuts[(size_t)f][(size_t)b];
+				node_bin[(size_t)parent.node] = (uint8_t)b;
 				pn.left = (int32_t)nodes.size();
 				pn.right = pn.left + 1;
 				left.node = pn.left;
 				right.node = pn.right;
 				nodes.push_back(Node());
 				nodes.push_back(Node());
+				node_bin.resize(nodes.size());
 				Leaf &small = (left.end - left.begin) <= (right.end - right.begin) ? left : right;
 				Leaf &large = (&small == &left) ? right : left;
 				build_hist(small);
@@ -345,7 +447,17 @@ struct GbdtLearner : Learner {
 			if (sampled < n) {
 				ParallelFor(n, 16384, [&](size_t i0, size_t i1) {
 					for (size_t i = i0; i < i1; i++) {
-						F[i] += TreeValue(root, ds.Row(tr[i]));
+						if (rows_have_nan) {
+							F[i] += TreeValue(root, ds.Row(tr[i]));
+							continue;
+						}
+						const uint8_t *bi = &bins[i * (size_t)width];
+						int32_t nd = root;
+						while (nodes[(size_t)nd].feature >= 0) {
+							const Node &node = nodes[(size_t)nd];
+							nd = bi[node.feature] <= node_bin[(size_t)nd] ? node.left : node.right;
+						}
+						F[i] += nodes[(size_t)nd].value;
 					}
 				});
 			}
