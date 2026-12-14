@@ -145,6 +145,23 @@ SELECT CAST(count(DISTINCT feature) FILTER (WHERE feature LIKE 'messages%') > 0 
 ----
 1
 
+# a child's foreign keys name rows, so they are not summed like measurements
+statement ok
+CREATE TABLE friendships (person INTEGER REFERENCES people(id), friend INTEGER REFERENCES people(id), made_at TIMESTAMP, w DOUBLE);
+
+statement ok
+INSERT INTO friendships SELECT id, (id * 13) % 600, ts - INTERVAL '2 days', (id % 3) * 1.0 FROM people;
+
+statement ok
+SELECT * FROM pql_exec('TRAIN MODEL fkcols PREDICT COUNT(messages) FOR people AT ts HORIZON 30 DAYS SPLIT TEMPORAL VALIDATE FROM ''2024-04-01'' TEST FROM ''2024-06-01'' OPTIONS (epochs = 5, hidden = 16)');
+
+query II
+SELECT CAST(count(*) FILTER (WHERE feature LIKE 'friendships%.w:%') > 0 AS INTEGER),
+       count(*) FILTER (WHERE feature LIKE 'friendships%.person:%' OR feature LIKE 'friendships%.friend:%')
+FROM pql_exec('EXPLAIN MODEL fkcols');
+----
+1	0
+
 # ---------------------------------------------------------------------------
 # Two-hop SAGE: PREDICT and BACKTEST replay what was trained (they used to read
 # past the end of the one-hop prefix sums).

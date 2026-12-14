@@ -1050,6 +1050,18 @@ inline bool MirrorsEntityRows(const Link &lk, const Frame &entity, int anchor_co
 	return anchored > 0 && mirrored * 2 >= anchored;
 }
 
+// A key names a row, it does not measure one: summed, user ids read as a magnitude.
+inline bool IsKeyColumn(const Database &db, const std::string &table, const std::string &column) {
+	const std::string t = ToUpper(table), c = ToUpper(column);
+	for (const auto &fk : db.fks) {
+		if ((ToUpper(fk.child_table) == t && ToUpper(fk.child_column) == c) ||
+		    (ToUpper(fk.parent_table) == t && ToUpper(fk.parent_column) == c)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const Statement &stmt, int anchor_col,
                                   int target_col, int max_mean_cols, int max_categories = 16,
                                   double train_cutoff = std::numeric_limits<double>::infinity(),
@@ -1209,6 +1221,9 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 			// key says nothing about behaviour.
 			const std::string up = ToUpper(child.columns[c].name);
 			if (up == "ID" || (up.size() > 3 && up.compare(up.size() - 3, 3, "_ID") == 0)) {
+				continue;
+			}
+			if (IsKeyColumn(db, lk.child_table, child.columns[c].name)) {
 				continue;
 			}
 			if (IsExcluded(stmt, entity, lk.child_table, child.columns[c].name)) {
