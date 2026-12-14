@@ -157,7 +157,8 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 		}
 	}
 	model.target.classification = binary;
-	rep.metric_name = binary ? "auroc" : "mae";
+	model.target.rmse = !binary && ToUpper(stmt.options.Str("METRIC", "mae")) == "RMSE";
+	rep.metric_name = binary ? "auroc" : (model.target.rmse ? "rmse" : "mae");
 	// Residual only helps a real forecast; an attribute has no "previous window".
 	model.target.residual = forecast && !binary;
 	model.target.nonnegative = stmt.target.kind == TargetKind::COUNT || stmt.target.kind == TargetKind::EXISTS;

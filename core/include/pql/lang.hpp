@@ -518,7 +518,7 @@ struct Options {
 	// most common way to waste an afternoon.
 	static bool Known(const std::string &k) {
 		static const char *ok[] = {"EPOCHS", "HIDDEN",         "LR", "BATCH",      "SEED", "MEAN_COLS", "ARCH",
-		                           "LAYERS", "MAX_CATEGORIES", "L2", "LOG_TARGET", "TREES", "LEAVES", "SUBSAMPLE", "COLSAMPLE", "MIN_LEAF", "HUBER", "RECENCY", "REFIT", "AUTO_LOG", "AUTO_HUBER", nullptr};
+		                           "LAYERS", "MAX_CATEGORIES", "L2", "LOG_TARGET", "TREES", "LEAVES", "SUBSAMPLE", "COLSAMPLE", "MIN_LEAF", "HUBER", "RECENCY", "REFIT", "AUTO_LOG", "AUTO_HUBER", "METRIC", nullptr};
 		for (int i = 0; ok[i]; i++) {
 			if (k == ok[i]) {
 				return true;
@@ -1258,6 +1258,12 @@ private:
 			const std::string a = ToUpper(st.options.Str("ARCH", "mlp"));
 			if (!IsKnownArch(a)) {
 				throw ParseError("ARCH must be 'mlp', 'sage', 'gbdt' or 'auto'", 0);
+			}
+		}
+		if (st.options.Has("METRIC")) {
+			const std::string m = ToUpper(st.options.Str("METRIC", "mae"));
+			if (m != "MAE" && m != "RMSE") {
+				throw ParseError("METRIC must be 'mae' or 'rmse'", 0);
 			}
 		}
 		static const Bound bounds[] = {{"EPOCHS", 1, 100000},

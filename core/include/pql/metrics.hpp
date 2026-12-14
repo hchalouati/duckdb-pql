@@ -114,4 +114,15 @@ inline double MAE(const std::vector<std::pair<double, double>> &pred_true) {
 	return acc / double(pred_true.size());
 }
 
+inline double RMSE(const std::vector<std::pair<double, double>> &pred_true) {
+	if (pred_true.empty()) {
+		return std::numeric_limits<double>::quiet_NaN();
+	}
+	double acc = 0;
+	for (auto &p : pred_true) {
+		acc += (p.first - p.second) * (p.first - p.second);
+	}
+	return std::sqrt(acc / double(pred_true.size()));
+}
+
 } // namespace pql

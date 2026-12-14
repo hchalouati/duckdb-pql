@@ -113,6 +113,11 @@ TRAIN MODEL m PREDICT COUNT(orders) FOR customers AT last_seen HORIZON 30 DAYS O
 <REGEX>:.*AUTO_HUBER must be between 0 and 1.*
 
 statement error
+TRAIN MODEL m PREDICT COUNT(orders) FOR customers AT last_seen HORIZON 30 DAYS OPTIONS (metric = 'mape');
+----
+<REGEX>:.*METRIC must be 'mae' or 'rmse'.*
+
+statement error
 SELECT * FROM pql_exec('');
 ----
 <REGEX>:.*PQL.*
@@ -376,5 +381,16 @@ SELECT CAST(round(avg(abs(error)), 6) = round((SELECT test FROM tr), 6)
         AND round(avg(abs(baseline - actual)), 6) = round((SELECT baseline FROM tr), 6)
         AND count(*) = (SELECT test_rows FROM tr) AS INTEGER)
 FROM pql_exec('BACKTEST MODEL bt FROM ''2025-09-15''');
+----
+1
+
+# METRIC = 'rmse' selects and reports on root mean squared error, the measure R2 ranks by.
+statement ok
+CREATE TABLE trr AS SELECT * FROM pql_exec('TRAIN MODEL btr PREDICT SUM(orders.amount) FOR customers AT last_seen HORIZON 60 DAYS SPLIT TEMPORAL VALIDATE FROM ''2025-08-01'' TEST FROM ''2025-09-15'' OPTIONS (epochs = 20, metric = ''rmse'')');
+
+query I
+SELECT CAST((SELECT metric FROM trr) = 'rmse'
+        AND round(sqrt(avg(error * error)), 6) = round((SELECT test FROM trr), 6) AS INTEGER)
+FROM pql_exec('BACKTEST MODEL btr FROM ''2025-09-15''');
 ----
 1

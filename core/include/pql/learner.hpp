@@ -21,6 +21,7 @@ struct Target {
 	bool residual = false;    // output is base + f(x)
 	bool nonnegative = false; // counts and sums of non-negative columns
 	bool log_target = false;  // fitted on log1p(label), read back with expm1
+	bool rmse = false;
 	double mean = 0, sd = 1;  // regression targets are standardized
 	double lo = -std::numeric_limits<double>::infinity();
 	double hi = std::numeric_limits<double>::infinity();
@@ -167,7 +168,7 @@ inline double FoldMetric(const Dataset &ds, const std::vector<size_t> &fold, con
 		const Example &e = ds.examples[fold[i]];
 		pt.emplace_back(scores[i], t.Truth(e));
 	}
-	return -MAE(pt);
+	return t.rmse ? -RMSE(pt) : -MAE(pt);
 }
 
 // The test-fold numbers of the report, from the scores of the test fold.
@@ -194,10 +195,11 @@ inline void ReportTest(const Dataset &ds, const std::vector<size_t> &te, const s
 			const Example &e = ds.examples[te[i]];
 			const double truth = t.Truth(e);
 			pt.emplace_back(scores[i], truth);
-			base_err += std::fabs(e.base - truth);
+			base_err += t.rmse ? (e.base - truth) * (e.base - truth) : std::fabs(e.base - truth);
 		}
-		rep.test_metric = MAE(pt);
-		rep.baseline_metric = te.empty() ? 0.0 : base_err / double(te.size());
+		rep.test_metric = t.rmse ? RMSE(pt) : MAE(pt);
+		const double mean_err = te.empty() ? 0.0 : base_err / double(te.size());
+		rep.baseline_metric = t.rmse ? std::sqrt(mean_err) : mean_err;
 	}
 }
 
