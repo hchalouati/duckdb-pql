@@ -107,10 +107,10 @@ struct GbdtLearner : Learner {
 		}
 
 		std::vector<std::vector<float>> cuts((size_t)width);
-		{
-			const size_t stride = std::max<size_t>(1, n / 200000);
+		const size_t stride = std::max<size_t>(1, n / 200000);
+		ParallelFor((size_t)width, 1, [&](size_t f0, size_t f1) {
 			std::vector<float> v;
-			for (int f = 0; f < width; f++) {
+			for (int f = (int)f0; f < (int)f1; f++) {
 				v.clear();
 				for (size_t i = 0; i < n; i += stride) {
 					v.push_back(ds.Row(tr[i])[f]);
@@ -129,16 +129,18 @@ struct GbdtLearner : Learner {
 					}
 				}
 			}
-		}
+		});
 		std::vector<uint8_t> bins(n * (size_t)width);
-		for (size_t i = 0; i < n; i++) {
-			const float *x = ds.Row(tr[i]);
-			uint8_t *b = &bins[i * (size_t)width];
-			for (int f = 0; f < width; f++) {
-				const std::vector<float> &c = cuts[(size_t)f];
-				b[f] = (uint8_t)(std::lower_bound(c.begin(), c.end(), x[f]) - c.begin());
+		ParallelFor(n, 4096, [&](size_t i0, size_t i1) {
+			for (size_t i = i0; i < i1; i++) {
+				const float *x = ds.Row(tr[i]);
+				uint8_t *b = &bins[i * (size_t)width];
+				for (int f = 0; f < width; f++) {
+					const std::vector<float> &c = cuts[(size_t)f];
+					b[f] = (uint8_t)(std::lower_bound(c.begin(), c.end(), x[f]) - c.begin());
+				}
 			}
-		}
+		});
 
 		std::vector<float> y(n);
 		double ysum = 0;
@@ -159,21 +161,27 @@ struct GbdtLearner : Learner {
 		std::vector<uint32_t> idx(n);
 		std::vector<double> scores;
 
+		// Split by feature, not by row: each bin still sums its rows in the serial order, so any thread count gives the same trees.
 		auto build_hist = [&](Leaf &lf) {
 			lf.hist.assign((size_t)width * 256, Bin());
 			Bin *hb = lf.hist.data();
-			for (size_t k = lf.begin; k < lf.end; k++) {
-				const uint32_t i = idx[k];
-				const uint8_t *b = &bins[(size_t)i * (size_t)width];
-				const double gi = g[i], hi = h[i];
-				for (int f = 0; f < width; f++) {
-					Bin &bb = hb[(size_t)f * 256 + b[f]];
-					bb.g += gi;
-					bb.h += hi;
-					bb.c++;
+			const size_t rows = lf.end - lf.begin;
+			const size_t feature_grain = rows * (size_t)width >= (size_t(1) << 18) ? 4 : (size_t)width;
+			ParallelFor((size_t)width, feature_grain, [&](size_t f0, size_t f1) {
+				for (size_t k = lf.begin; k < lf.end; k++) {
+					const uint32_t i = idx[k];
+					const uint8_t *b = &bins[(size_t)i * (size_t)width];
+					const double gi = g[i], hi = h[i];
+					for (size_t f = f0; f < f1; f++) {
+						Bin &bb = hb[f * 256 + b[f]];
+						bb.g += gi;
+						bb.h += hi;
+						bb.c++;
+					}
 				}
-			}
+			});
 		};
+		std::vector<Split> per_feature((size_t)width);
 		auto find_split = [&](Leaf &lf) {
 			lf.best = Split();
 			const size_t cnt = lf.end - lf.begin;
@@ -181,31 +189,40 @@ struct GbdtLearner : Learner {
 				return;
 			}
 			const double parent = lf.g * lf.g / (lf.h + lambda);
-			for (int f = 0; f < width; f++) {
-				const size_t nb = cuts[(size_t)f].size();
-				if (nb == 0 || !use_feature[(size_t)f]) {
-					continue;
-				}
-				const Bin *hb = &lf.hist[(size_t)f * 256];
-				double gl = 0, hl = 0;
-				size_t cl = 0;
-				for (size_t b = 0; b < nb; b++) {
-					gl += hb[b].g;
-					hl += hb[b].h;
-					cl += hb[b].c;
-					if (cl < min_leaf) {
+			ParallelFor((size_t)width, 32, [&](size_t f0, size_t f1) {
+				for (size_t f = f0; f < f1; f++) {
+					Split &best = per_feature[f];
+					best = Split();
+					const size_t nb = cuts[f].size();
+					if (nb == 0 || !use_feature[f]) {
 						continue;
 					}
-					if (cnt - cl < min_leaf) {
-						break;
+					const Bin *hb = &lf.hist[f * 256];
+					double gl = 0, hl = 0;
+					size_t cl = 0;
+					for (size_t b = 0; b < nb; b++) {
+						gl += hb[b].g;
+						hl += hb[b].h;
+						cl += hb[b].c;
+						if (cl < min_leaf) {
+							continue;
+						}
+						if (cnt - cl < min_leaf) {
+							break;
+						}
+						const double gr = lf.g - gl, hr = lf.h - hl;
+						const double gain = gl * gl / (hl + lambda) + gr * gr / (hr + lambda) - parent;
+						if (gain > best.gain) {
+							best.gain = gain;
+							best.feature = (int)f;
+							best.bin = (int)b;
+						}
 					}
-					const double gr = lf.g - gl, hr = lf.h - hl;
-					const double gain = gl * gl / (hl + lambda) + gr * gr / (hr + lambda) - parent;
-					if (gain > lf.best.gain) {
-						lf.best.gain = gain;
-						lf.best.feature = f;
-						lf.best.bin = (int)b;
-					}
+				}
+			});
+			for (int f = 0; f < width; f++) {
+				if (per_feature[(size_t)f].gain > lf.best.gain) {
+					lf.best = per_feature[(size_t)f];
 				}
 			}
 		};
@@ -218,17 +235,19 @@ struct GbdtLearner : Learner {
 			if (ctx.cancelled) {
 				ctx.cancelled();
 			}
-			for (size_t i = 0; i < n; i++) {
-				if (binary) {
-					const double p = 1.0 / (1.0 + std::exp(-F[i]));
-					g[i] = (float)((p - y[i]) * weight[tr[i]]);
-					h[i] = (float)(std::max(p * (1.0 - p), 1e-6) * weight[tr[i]]);
-				} else {
-					const double d = F[i] - y[i];
-					g[i] = (float)((d > huber ? huber : (d < -huber ? -huber : d)) * weight[tr[i]]);
-					h[i] = weight[tr[i]];
+			ParallelFor(n, 16384, [&](size_t i0, size_t i1) {
+				for (size_t i = i0; i < i1; i++) {
+					if (binary) {
+						const double p = 1.0 / (1.0 + std::exp(-F[i]));
+						g[i] = (float)((p - y[i]) * weight[tr[i]]);
+						h[i] = (float)(std::max(p * (1.0 - p), 1e-6) * weight[tr[i]]);
+					} else {
+						const double d = F[i] - y[i];
+						g[i] = (float)((d > huber ? huber : (d < -huber ? -huber : d)) * weight[tr[i]]);
+						h[i] = weight[tr[i]];
+					}
 				}
-			}
+			});
 			size_t sampled = 0;
 			for (size_t i = 0; i < n; i++) {
 				if (subsample >= 1.0 || uniform() < subsample) {
@@ -296,11 +315,13 @@ struct GbdtLearner : Learner {
 				Leaf &large = (&small == &left) ? right : left;
 				build_hist(small);
 				large.hist = std::move(parent.hist);
-				for (size_t k = 0; k < large.hist.size(); k++) {
-					large.hist[k].g -= small.hist[k].g;
-					large.hist[k].h -= small.hist[k].h;
-					large.hist[k].c -= small.hist[k].c;
-				}
+				ParallelFor(large.hist.size(), 16384, [&](size_t k0, size_t k1) {
+					for (size_t k = k0; k < k1; k++) {
+						large.hist[k].g -= small.hist[k].g;
+						large.hist[k].h -= small.hist[k].h;
+						large.hist[k].c -= small.hist[k].c;
+					}
+				});
 				for (size_t k = small.begin; k < small.end; k++) {
 					small.g += g[idx[k]];
 					small.h += h[idx[k]];
@@ -322,9 +343,11 @@ struct GbdtLearner : Learner {
 				}
 			}
 			if (sampled < n) {
-				for (size_t i = 0; i < n; i++) {
-					F[i] += TreeValue(root, ds.Row(tr[i]));
-				}
+				ParallelFor(n, 16384, [&](size_t i0, size_t i1) {
+					for (size_t i = i0; i < i1; i++) {
+						F[i] += TreeValue(root, ds.Row(tr[i]));
+					}
+				});
 			}
 			rep.epochs_run = t + 1;
 			if (ntr_val == 0) {
@@ -332,10 +355,12 @@ struct GbdtLearner : Learner {
 				continue;
 			}
 			scores.assign(ntr_val, 0.0);
-			for (size_t i = 0; i < ntr_val; i++) {
-				fva[i] += TreeValue(root, ds.Row(va[i]));
-				scores[i] = ctx.target.Decode(fva[i], ds.examples[va[i]].base);
-			}
+			ParallelFor(ntr_val, 16384, [&](size_t i0, size_t i1) {
+				for (size_t i = i0; i < i1; i++) {
+					fva[i] += TreeValue(root, ds.Row(va[i]));
+					scores[i] = ctx.target.Decode(fva[i], ds.examples[va[i]].base);
+				}
+			});
 			const double m = FoldMetric(ds, va, scores, ctx.target);
 			if (!std::isnan(m) && m > best_val) {
 				best_val = m;

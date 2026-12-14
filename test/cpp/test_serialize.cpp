@@ -127,8 +127,32 @@ static int RoundTrip(const char *label, const char *train, const char *predict, 
 	return fails;
 }
 
+static int SameAcrossThreads(const char *label, const char *train, size_t n_users) {
+	Database db = MakeDb(5, n_users);
+	std::string bytes[2];
+	size_t rows = 0;
+	const int threads[2] = {1, 8};
+	for (int k = 0; k < 2; k++) {
+		SetThreads(threads[k]);
+		Model m;
+		const TrainReport rep = TrainModel(db, Parse(train), m);
+		rows = rep.n_train;
+		bytes[k] = SerializeModel(m);
+	}
+	SetThreads(0);
+	const bool same = bytes[0] == bytes[1];
+	printf("   %s: %zu training rows, 1 and 8 threads %s\n", label, rows, same ? "identical" : "DIFFER");
+	if (!same) {
+		printf("   FAIL %s: the model depends on the thread count\n", label);
+	}
+	return same ? 0 : 1;
+}
+
 int main() {
 	int fails = 0;
+	printf("== threads: the same model whatever the thread count\n");
+	fails += SameAcrossThreads("gbdt past labels", "TRAIN MODEL t1 PREDICT events.amount FOR events AT ts HORIZON 30 DAYS OPTIONS (arch = 'gbdt', trees = 30)", 6000);
+	fails += SameAcrossThreads("auto exists", "TRAIN MODEL t2 PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS OPTIONS (arch = 'auto', epochs = 5, trees = 30)", 6000);
 	printf("== round trip: predictions bit-identical after serialize/deserialize\n");
 	fails += RoundTrip("mlp forecast",
 	                   "TRAIN MODEL f PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS OPTIONS (epochs = 20)",

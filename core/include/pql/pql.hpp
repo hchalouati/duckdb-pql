@@ -103,6 +103,7 @@
 #pragma once
 
 #include "pql/common.hpp"
+#include "pql/parallel.hpp"
 #include "pql/lang.hpp"
 #include "pql/data.hpp"
 #include "pql/features.hpp"
