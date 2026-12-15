@@ -231,6 +231,9 @@ struct Model {
 			bytes += (cc.slot_by_code.size() + cc.freq_by_code.size()) * 4;
 		}
 		bytes += features.self_cols.size() * 48 + features.link_aggs.size() * 96;
+		for (const auto &tc : features.text_cols) {
+			bytes += (tc.w.size() + tc.idf.size() + tc.bias.size() + tc.score_by_code.size() + tc.via.size()) * 4;
+		}
 		return bytes;
 	}
 };

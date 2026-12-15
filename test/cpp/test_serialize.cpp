@@ -27,6 +27,9 @@ static Database MakeDb(uint32_t seed, size_t n_users = 400) {
 	Column ten = MakeCol("tenure", ColType::DOUBLE, n_users);
 	Column plan = MakeCol("plan", ColType::CATEGORY, n_users);
 	Column churn = MakeCol("churned", ColType::BOOL, n_users);
+	Column bio = MakeCol("bio", ColType::CATEGORY, n_users);
+	Column nick = MakeCol("nick", ColType::CATEGORY, n_users);
+	static const char *syll[] = {"ka", "lo", "mi", "ne", "ru", "ta", "vo", "zi"};
 	std::vector<double> rate(n_users), anchor(n_users);
 	for (size_t i = 0; i < n_users; i++) {
 		uid.num[i] = double(i);
@@ -36,8 +39,12 @@ static Database MakeDb(uint32_t seed, size_t n_users = 400) {
 		ten.num[i] = 100.0 + U(rng) * 900.0;
 		plan.code[i] = plan.dict.Intern(plans[i % 3]);
 		churn.num[i] = (rate[i] < 0.4) != (i % 3 == 2) ? 1.0 : 0.0;
+		bio.code[i] = bio.dict.Intern(std::string(rate[i] < 0.4 ? "a quiet reader" : "a busy buyer") + " number " +
+		                              std::to_string(i));
+		nick.code[i] = nick.dict.Intern(std::string(syll[rng() % 8]) + syll[rng() % 8] + " " + syll[rng() % 8] + " " +
+		                                std::to_string(i));
 	}
-	users.columns = {uid, uts, ten, plan, churn};
+	users.columns = {uid, uts, ten, plan, churn, bio, nick};
 	users.nrows = n_users;
 
 	std::vector<double> e_uid, e_ts, e_amt;
@@ -182,6 +189,27 @@ int main() {
 		TrainModel(db, Parse("TRAIN MODEL lh PREDICT events.amount FOR events AT ts HORIZON 30 DAYS OPTIONS (arch = 'gbdt', trees = 20)"), m);
 		if (m.features.label_hists.size() != 1 || m.features.label_hists[0].key != "user_id") {
 			printf("   FAIL gbdt past labels: expected one label history keyed by user_id\n");
+			fails++;
+		}
+	}
+	fails += RoundTrip("gbdt own text",
+	                   "TRAIN MODEL tx PREDICT users.churned FOR users OPTIONS (arch = 'gbdt', trees = 20, text = 1)",
+	                   "PREDICT users.churned FOR users USING MODEL tx", false);
+	fails += RoundTrip("gbdt parent text",
+	                   "TRAIN MODEL tp PREDICT events.amount FOR events AT ts HORIZON 30 DAYS "
+	                   "OPTIONS (arch = 'gbdt', trees = 20, text = 1)",
+	                   "PREDICT events.amount FOR events WHERE user_id < 20 USING MODEL tp", false);
+	{
+		Database db;
+		db.tables.push_back(MakeDb(11).tables[0]);
+		db.BuildLinks({});
+		Model off, on;
+		const TrainReport a = TrainModel(db, Parse("TRAIN MODEL a PREDICT users.churned FOR users OPTIONS (arch = 'gbdt', trees = 20)"), off);
+		const TrainReport b = TrainModel(db, Parse("TRAIN MODEL b PREDICT users.churned FOR users OPTIONS (arch = 'gbdt', trees = 20, text = 1)"), on);
+		if (on.features.text_cols.size() != 1 || on.features.text_cols[0].name != "bio" || !off.features.text_cols.empty() ||
+		    !(b.val_metric > a.val_metric + 0.05)) {
+			printf("   FAIL text: expected one text column lifting validation, got %zu and %.3f vs %.3f\n",
+			       on.features.text_cols.size(), b.val_metric, a.val_metric);
 			fails++;
 		}
 	}

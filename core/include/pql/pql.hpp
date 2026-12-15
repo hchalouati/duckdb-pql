@@ -106,6 +106,7 @@
 #include "pql/parallel.hpp"
 #include "pql/lang.hpp"
 #include "pql/data.hpp"
+#include "pql/text.hpp"
 #include "pql/features.hpp"
 #include "pql/metrics.hpp"
 #include "pql/kernels.hpp"

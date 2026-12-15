@@ -4,7 +4,7 @@
 
 namespace pql {
 
-static const uint32_t kArtifactFormat = 6;
+static const uint32_t kArtifactFormat = 7;
 static const char kArtifactMagic[4] = {'P', 'Q', 'L', 'M'};
 
 class ArtifactWriter {
@@ -257,6 +257,17 @@ inline void WriteFeatures(ArtifactWriter &w, const FeatureSpec &f) {
 		w.F64(h.mu);
 		w.F64(h.sd);
 	}
+	w.U64(f.text_cols.size());
+	for (const auto &tc : f.text_cols) {
+		w.Str(tc.name);
+		w.Str(tc.via_table);
+		w.Str(tc.via_key);
+		w.Floats(tc.w);
+		w.Floats(tc.idf);
+		w.Floats(tc.bias);
+		w.F64(tc.mu);
+		w.F64(tc.sd);
+	}
 	w.I32(f.width);
 }
 
@@ -300,6 +311,21 @@ inline FeatureSpec ReadFeatures(ArtifactReader &r) {
 		h.binary = r.Bool();
 		h.mu = r.F64();
 		h.sd = r.F64();
+	}
+	f.text_cols.resize(r.Count(0));
+	for (auto &tc : f.text_cols) {
+		tc.name = r.Str();
+		tc.via_table = r.Str();
+		tc.via_key = r.Str();
+		tc.w = r.Floats();
+		tc.idf = r.Floats();
+		tc.bias = r.Floats();
+		if (tc.w.size() != (size_t)kTextFolds * kTextBuckets || tc.idf.size() != kTextBuckets ||
+		    tc.bias.size() != (size_t)kTextFolds) {
+			throw std::runtime_error("pql: the stored model's text weights are damaged");
+		}
+		tc.mu = r.F64();
+		tc.sd = r.F64();
 	}
 	f.width = r.I32();
 	return f;

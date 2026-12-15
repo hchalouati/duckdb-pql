@@ -5,6 +5,7 @@
 
 #include <functional>
 #include "pql/data.hpp"
+#include "pql/text.hpp"
 
 namespace pql {
 
@@ -141,6 +142,44 @@ struct FeatureSpec {
 	std::vector<CatCol> cat_cols;
 	std::vector<LinkAgg> link_aggs;
 	std::vector<LabelHist> label_hists;
+	struct TextCol {
+		std::string name, via_table, via_key;
+		int index = -1;
+		std::vector<float> w, idf, bias;
+		double mu = 0, sd = 1;
+		std::vector<uint32_t> via;
+		const Frame *frame = nullptr;
+		std::vector<float> score_by_code;
+
+		static const std::string &Text(const Column &col, uint32_t code) {
+			static const std::string none;
+			return code > 0 && code < col.dict.values.size() ? col.dict.values[code] : none;
+		}
+
+		double Score(const std::string &text, const TextDoc &d) const {
+			const size_t k = TextStringHash(text) % kTextFolds;
+			return TextDot(d, w.data() + k * kTextBuckets, bias[k]);
+		}
+
+		void Resolve(const Column &col) {
+			score_by_code.clear();
+			if (w.empty()) {
+				return;
+			}
+			score_by_code.assign(std::max<size_t>(1, col.dict.values.size()), 0.0f);
+			ParallelFor(score_by_code.size(), 512, [&](size_t b, size_t e) {
+				std::vector<uint32_t> terms;
+				TextDoc d;
+				for (size_t c = b; c < e; c++) {
+					const std::string &text = Text(col, (uint32_t)c);
+					TextTerms(text, terms);
+					TextVector(terms, idf, d);
+					score_by_code[c] = float((Score(text, d) - mu) / sd);
+				}
+			});
+		}
+	};
+	std::vector<TextCol> text_cols;
 	std::string label_entity; // the table label_hists read, set with them
 	// Where the anchor falls in the week and in the year, as sine and cosine
 	// pairs. The anchor's raw value is deliberately not a feature: it is a
@@ -230,6 +269,21 @@ struct FeatureSpec {
 				                         "' of '" + entity.name + "' are needed for this model's past labels");
 			}
 		}
+		for (auto &tc : text_cols) {
+			tc.frame = nullptr;
+			if (!tc.via_table.empty()) {
+				tc.via = ViaRows(db, entity, tc.via_table, tc.via_key);
+				tc.frame = &db.At(tc.via_table);
+			}
+			const Frame &src = tc.frame ? *tc.frame : entity;
+			const int i = src.Find(tc.name);
+			if (i < 0 || src.columns[(size_t)i].type != ColType::CATEGORY) {
+				throw std::runtime_error("pql: text column '" + src.name + "." + tc.name +
+				                         "' used by this model is not present any more");
+			}
+			tc.index = i;
+			tc.Resolve(src.columns[(size_t)i]);
+		}
 	}
 
 	// One label per feature group, in the order BuildFeatures emits them, with the
@@ -287,6 +341,9 @@ struct FeatureSpec {
 				out.emplace_back(name + ": never positive", 1);
 			}
 		}
+		for (const auto &tc : text_cols) {
+			out.emplace_back((tc.via_table.empty() ? tc.name : tc.via_table + "." + tc.name) + " (words)", 1);
+		}
 		return out;
 	}
 
@@ -313,6 +370,7 @@ struct FeatureSpec {
 		for (const auto &h : label_hists) {
 			width += LabelHistWidth(h);
 		}
+		width += (int)text_cols.size();
 	}
 };
 
@@ -770,6 +828,16 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
 			}
 		}
 		k += width;
+	}
+	for (const auto &tc : spec.text_cols) {
+		if (tc.score_by_code.empty()) {
+			out[k++] = 0.0f;
+			continue;
+		}
+		const uint32_t r = tc.frame ? tc.via[row] : row;
+		const Column &c = (tc.frame ? *tc.frame : entity).columns[(size_t)tc.index];
+		const uint32_t code = r != UINT32_MAX && c.valid[r] && c.code[r] < tc.score_by_code.size() ? c.code[r] : 0u;
+		out[k++] = tc.score_by_code[code];
 	}
 }
 
@@ -1375,6 +1443,49 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 			h.anchor_col = anchor_col;
 			spec.label_hists.push_back(h);
 			spec.label_entity = entity.name;
+		}
+	}
+	if (stmt.options.Num("TEXT", 0) > 0.5) {
+		auto many_values = [&](const Column &c) {
+			std::vector<uint8_t> seen(c.dict.values.size(), 0);
+			size_t distinct = 0;
+			for (size_t r = 0; r < c.valid.size() && distinct <= (size_t)max_categories; r++) {
+				if (c.valid[r] && c.code[r] < seen.size() && !seen[c.code[r]]) {
+					seen[c.code[r]] = 1;
+					distinct++;
+				}
+			}
+			return distinct > (size_t)max_categories;
+		};
+		if (!moments) {
+			for (size_t i = 0; i < entity.columns.size(); i++) {
+				const Column &c = entity.columns[i];
+				if (excluded[i] || c.type != ColType::CATEGORY || IsExcluded(stmt, entity, entity.name, c.name) ||
+				    !many_values(c)) {
+					continue;
+				}
+				FeatureSpec::TextCol tc;
+				tc.name = c.name;
+				spec.text_cols.push_back(tc);
+			}
+		}
+		for (const Link &up : db.links) {
+			if (ToUpper(up.child_table) != ToUpper(entity.name) || ToUpper(up.parent_table) == ToUpper(entity.name) ||
+			    up.child_key_col < 0) {
+				continue;
+			}
+			const Frame &parent = db.At(up.parent_table);
+			for (const Column &c : parent.columns) {
+				if (c.type != ColType::CATEGORY || IsKeyColumn(db, parent.name, c.name) ||
+				    IsExcluded(stmt, entity, parent.name, c.name) || !many_values(c)) {
+					continue;
+				}
+				FeatureSpec::TextCol tc;
+				tc.name = c.name;
+				tc.via_table = parent.name;
+				tc.via_key = entity.columns[(size_t)up.child_key_col].name;
+				spec.text_cols.push_back(tc);
+			}
 		}
 	}
 	spec.ComputeWidth();
