@@ -1318,11 +1318,13 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 			if (via.empty()) {
 				via = InvertLink(up, entity.nrows);
 			}
-			if (target_col >= 0 && anchor_col >= 0 && MirrorsEntityRows(lk, entity, anchor_col, via)) {
+			if (target_col >= 0 && anchor_col >= 0 && stmt.options.Num("SAME_INSTANT", 0) < 0.5 &&
+			    MirrorsEntityRows(lk, entity, anchor_col, via)) {
 				throw std::runtime_error("pql: '" + lk.child_table + "' has a row for the same " + up.parent_table +
 				                         " at the same instant as most rows of '" + entity.name +
 				                         "', so it reads like a copy of the rows being predicted and may hold "
-				                         "their labels. Leave it out with USING GRAPH.");
+				                         "their labels. Leave it out with USING GRAPH, or state with SAME_INSTANT = 1 that rows at a row's own instant are "
+				                         "known when it is predicted.");
 			}
 			add_link(l, up.parent_table, via_key, &via);
 		}

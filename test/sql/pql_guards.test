@@ -433,6 +433,10 @@ TRAIN MODEL bad PREDICT weeks.label FOR weeks AT ts OPTIONS (epochs = 2);
 statement ok
 TRAIN MODEL wk PREDICT weeks.label FOR weeks AT ts USING GRAPH (weeks, users, events) OPTIONS (epochs = 2);
 
+# the user can state that rows at a row's own instant are known when it is predicted
+statement ok
+TRAIN MODEL wsi PREDICT weeks.label FOR weeks AT ts OPTIONS (epochs = 2, same_instant = 1);
+
 # A table whose rows all come after the training era taught the model nothing,
 # so what it holds at prediction time must not move the predictions.
 statement ok
