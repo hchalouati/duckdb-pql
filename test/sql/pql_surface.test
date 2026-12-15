@@ -118,6 +118,11 @@ TRAIN MODEL m PREDICT COUNT(orders) FOR customers AT last_seen HORIZON 30 DAYS O
 <REGEX>:.*METRIC must be 'mae' or 'rmse'.*
 
 statement error
+TRAIN MODEL m PREDICT COUNT(orders) FOR customers AT last_seen HORIZON 30 DAYS OPTIONS (auto_sample = -1);
+----
+<REGEX>:.*AUTO_SAMPLE must be between 0 and 1000000000.*
+
+statement error
 SELECT * FROM pql_exec('');
 ----
 <REGEX>:.*PQL.*
@@ -392,5 +397,12 @@ query I
 SELECT CAST((SELECT metric FROM trr) = 'rmse'
         AND round(sqrt(avg(error * error)), 6) = round((SELECT test FROM trr), 6) AS INTEGER)
 FROM pql_exec('BACKTEST MODEL btr FROM ''2025-09-15''');
+----
+1
+
+# auto ranks its candidates on a sample, then fits the winner on every training row
+query I
+SELECT CAST((SELECT train_rows FROM pql_exec('TRAIN MODEL sm PREDICT SUM(orders.amount) FOR customers AT last_seen HORIZON 60 DAYS SPLIT TEMPORAL VALIDATE FROM ''2025-08-01'' TEST FROM ''2025-09-15'' OPTIONS (arch = ''auto'', epochs = 5, trees = 20, auto_sample = 30)'))
+        = (SELECT train_rows FROM trr) AS INTEGER);
 ----
 1
