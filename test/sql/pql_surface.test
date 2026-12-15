@@ -123,6 +123,11 @@ TRAIN MODEL m PREDICT COUNT(orders) FOR customers AT last_seen HORIZON 30 DAYS O
 <REGEX>:.*AUTO_SAMPLE must be between 0 and 1000000000.*
 
 statement error
+TRAIN MODEL m PREDICT COUNT(orders) FOR customers AT last_seen HORIZON 30 DAYS OPTIONS (same_instant = 2);
+----
+<REGEX>:.*SAME_INSTANT must be between 0 and 1.*
+
+statement error
 SELECT * FROM pql_exec('');
 ----
 <REGEX>:.*PQL.*
