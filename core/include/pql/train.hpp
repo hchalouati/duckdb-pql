@@ -239,6 +239,26 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 		bool have = false;
 		Statement chosen = stmt;
 		Target chosen_target = model.target;
+		// Candidates are ranked on a sample, then only the winner sees every row: ranking needs far fewer rows than fitting.
+		const size_t sample_rows = (size_t)stmt.options.Num("AUTO_SAMPLE", 1000000);
+		std::vector<size_t> sampled_tr;
+		if (sample_rows > 0 && tr.size() > sample_rows) {
+			std::mt19937_64 pick(seed ^ 0x5bd1e995ULL);
+			std::vector<size_t> order(tr.size());
+			for (size_t i = 0; i < order.size(); i++) {
+				order[i] = i;
+			}
+			for (size_t i = 0; i < sample_rows; i++) {
+				std::swap(order[i], order[i + (size_t)(pick() % (uint64_t)(order.size() - i))]);
+			}
+			order.resize(sample_rows);
+			std::sort(order.begin(), order.end());
+			sampled_tr.reserve(sample_rows);
+			for (size_t i : order) {
+				sampled_tr.push_back(tr[i]);
+			}
+		}
+		const std::vector<size_t> &rank_tr = sampled_tr.empty() ? tr : sampled_tr;
 		for (const Statement &cand : AutoCandidates(stmt, !binary, log_allowed)) {
 			Target t = model.target;
 			if (!binary) {
@@ -247,8 +267,8 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 			}
 			TrainReport crep = rep;
 			std::unique_ptr<Learner> learner = MakeLearner(cand);
-			const FitContext cctx {db, entity,     cand,       model.features, ds, tr, va,
-			                       te, anchor_col, target_col, train_cutoff,   seed, t,  cancelled};
+			const FitContext cctx {db, entity,     cand,       model.features, ds, rank_tr, va,
+			                       te, anchor_col, target_col, train_cutoff,   seed, t,       cancelled};
 			learner->Fit(cctx, crep);
 			const double v = crep.val_metric;
 			const bool better = !std::isnan(v) && (!have || std::isnan(rep.val_metric) ||
@@ -262,6 +282,15 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 			}
 		}
 		model.target = chosen_target;
+		if (!sampled_tr.empty()) {
+			TrainReport full = rep;
+			std::unique_ptr<Learner> learner = MakeLearner(chosen);
+			const FitContext fctx {db, entity,     chosen,     model.features, ds,   tr,           va,
+			                       te, anchor_col, target_col, train_cutoff,   seed, model.target, cancelled};
+			learner->Fit(fctx, full);
+			model.learner = std::move(learner);
+			rep = full;
+		}
 		RefitOnValidation(db, entity, chosen, model, ds, tr, va, te, anchor_col, target_col, train_cutoff, seed,
 		                  cancelled, rep);
 	} else {
