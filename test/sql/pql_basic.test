@@ -465,3 +465,36 @@ TRAIN MODEL typo2 PREDICT COUNT(visits) FOR members AT joined HORIZON 30 DAYS
   EXCLUDE (visits.nosuch) OPTIONS (epochs = 5);
 ----
 <REGEX>:.*EXCLUDE names 'visits.nosuch'.*
+
+# The words of a parent's free text carry the label here; without TEXT the model cannot read them.
+statement ok
+CREATE TABLE studies (id INTEGER PRIMARY KEY, title VARCHAR);
+
+statement ok
+INSERT INTO studies SELECT i, (CASE WHEN hash(i) % 3 = 0 THEN 'a pediatric study of ' ELSE 'an adult trial on ' END) || (['heart', 'lung', 'skin', 'bone'])[(1 + hash(i * 7) % 4)::BIGINT] || ' number ' || i::VARCHAR FROM range(1, 2001) t(i);
+
+statement ok
+CREATE TABLE elig (id INTEGER PRIMARY KEY, study_id INTEGER REFERENCES studies(id), ts TIMESTAMP, adult DOUBLE);
+
+statement ok
+INSERT INTO elig SELECT i, i, TIMESTAMP '2020-01-01' + INTERVAL 1 HOUR * i, CASE WHEN hash(i) % 3 = 0 THEN 0 ELSE 1 END FROM range(1, 2001) t(i);
+
+query I
+SELECT val < 0.7 FROM pql_exec('TRAIN MODEL notext PREDICT elig.adult FOR elig AT ts OPTIONS (arch = ''gbdt'', trees = 30)');
+----
+true
+
+query I
+SELECT val > 0.95 FROM pql_exec('TRAIN MODEL withtext PREDICT elig.adult FOR elig AT ts OPTIONS (arch = ''gbdt'', trees = 30, text = 1)');
+----
+true
+
+query T
+SELECT feature FROM pql_exec('EXPLAIN MODEL withtext') WHERE feature LIKE '%words%';
+----
+studies.title (words)
+
+query I
+SELECT min(p.prediction) FILTER (WHERE e.adult = 1) > max(p.prediction) FILTER (WHERE e.adult = 0) FROM pql_exec('PREDICT elig.adult FOR elig WHERE id > 1600 USING MODEL withtext') p JOIN elig e ON e.id = p.id;
+----
+true

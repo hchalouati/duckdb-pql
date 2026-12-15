@@ -25,6 +25,125 @@ inline void RefitOnValidation(const Database &db, const Frame &entity, const Sta
                               const std::vector<size_t> &te, int anchor_col, int target_col, double train_cutoff,
                               uint64_t seed, const CancelCheck &cancelled, TrainReport &rep);
 
+// Every row is scored by the fold model chosen by its text, which never saw that text, so training rows and new rows share one distribution.
+inline void FitTextCols(const Database &db, const Frame &entity, FeatureSpec &spec, Dataset &ds,
+                        const std::vector<size_t> &tr, bool binary, uint64_t seed) {
+	if (spec.text_cols.empty() || tr.empty()) {
+		return;
+	}
+	const size_t nex = ds.examples.size();
+	double lmu = 0, lsd = 1;
+	if (!binary) {
+		double s1 = 0, s2 = 0;
+		for (size_t i : tr) {
+			s1 += ds.examples[i].label;
+			s2 += ds.examples[i].label * ds.examples[i].label;
+		}
+		lmu = s1 / double(tr.size());
+		const double var = tr.size() > 1 ? (s2 - double(tr.size()) * lmu * lmu) / double(tr.size() - 1) : 0.0;
+		lsd = var > 1e-18 ? std::sqrt(var) : 1.0;
+	}
+	size_t slot = (size_t)spec.width - spec.text_cols.size();
+	for (auto &tc : spec.text_cols) {
+		tc.frame = nullptr;
+		tc.via.clear();
+		if (!tc.via_table.empty()) {
+			tc.via = ViaRows(db, entity, tc.via_table, tc.via_key);
+			tc.frame = &db.At(tc.via_table);
+		}
+		const Frame &src = tc.frame ? *tc.frame : entity;
+		tc.index = src.Find(tc.name);
+		const Column &col = src.columns[(size_t)tc.index];
+		std::vector<int32_t> doc_of(std::max<size_t>(1, col.dict.values.size()), -1);
+		std::vector<uint32_t> codes, ex_doc(nex);
+		for (size_t i = 0; i < nex; i++) {
+			uint32_t r = ds.examples[i].entity_row;
+			if (tc.frame) {
+				r = tc.via[r];
+			}
+			const uint32_t code = (r == UINT32_MAX || !col.valid[r] || col.code[r] >= doc_of.size()) ? 0u : col.code[r];
+			if (doc_of[code] < 0) {
+				doc_of[code] = (int32_t)codes.size();
+				codes.push_back(code);
+			}
+			ex_doc[i] = (uint32_t)doc_of[code];
+		}
+		const size_t nd = codes.size();
+		std::vector<double> y(nd, 0.0), n(nd, 0.0);
+		for (size_t i : tr) {
+			const double l = ds.examples[i].label;
+			y[ex_doc[i]] += binary ? l : (l - lmu) / lsd;
+			n[ex_doc[i]] += 1;
+		}
+		std::vector<std::vector<uint32_t>> terms(nd);
+		ParallelFor(nd, 256, [&](size_t b, size_t e) {
+			for (size_t d = b; d < e; d++) {
+				TextTerms(FeatureSpec::TextCol::Text(col, codes[d]), terms[d]);
+				std::sort(terms[d].begin(), terms[d].end());
+			}
+		});
+		std::vector<uint32_t> df(kTextBuckets, 0);
+		double ntrain = 0;
+		for (size_t d = 0; d < nd; d++) {
+			if (n[d] <= 0) {
+				continue;
+			}
+			ntrain += 1;
+			y[d] /= n[d];
+			for (size_t j = 0; j < terms[d].size(); j++) {
+				if (j == 0 || terms[d][j] != terms[d][j - 1]) {
+					df[terms[d][j]]++;
+				}
+			}
+		}
+		// Counted as if the document were not in the corpus: a word only it has then weighs what an unseen word weighs in a new row.
+		tc.idf.assign(kTextBuckets, 0.0f);
+		for (uint32_t b = 0; b < kTextBuckets; b++) {
+			tc.idf[b] = float(std::log((1.0 + ntrain) / (1.0 + (df[b] > 0 ? df[b] - 1 : 0))) + 1.0);
+		}
+		std::vector<TextDoc> docs(nd);
+		std::vector<uint8_t> fold(nd);
+		ParallelFor(nd, 256, [&](size_t b, size_t e) {
+			for (size_t d = b; d < e; d++) {
+				TextVector(terms[d], tc.idf, docs[d]);
+				fold[d] = (uint8_t)(TextStringHash(FeatureSpec::TextCol::Text(col, codes[d])) % kTextFolds);
+			}
+		});
+		tc.w.assign((size_t)kTextFolds * kTextBuckets, 0.0f);
+		tc.bias.assign(kTextFolds, 0.0f);
+		ParallelFor(kTextFolds, 1, [&](size_t b, size_t e) {
+			for (size_t k = b; k < e; k++) {
+				std::vector<uint32_t> use;
+				for (size_t d = 0; d < nd; d++) {
+					if (n[d] > 0 && fold[d] != k) {
+						use.push_back((uint32_t)d);
+					}
+				}
+				std::vector<float> wk;
+				FitTextLinear(docs, y, n, use, binary, seed + k, wk, tc.bias[k]);
+				std::copy(wk.begin(), wk.end(), tc.w.begin() + (std::ptrdiff_t)(k * kTextBuckets));
+			}
+		});
+		std::vector<double> score(nd);
+		for (size_t d = 0; d < nd; d++) {
+			score[d] = TextDot(docs[d], tc.w.data() + fold[d] * kTextBuckets, tc.bias[fold[d]]);
+		}
+		double s1 = 0, s2 = 0;
+		for (size_t i : tr) {
+			s1 += score[ex_doc[i]];
+			s2 += score[ex_doc[i]] * score[ex_doc[i]];
+		}
+		tc.mu = s1 / double(tr.size());
+		const double var = tr.size() > 1 ? (s2 - double(tr.size()) * tc.mu * tc.mu) / double(tr.size() - 1) : 0.0;
+		tc.sd = var > 1e-18 ? std::sqrt(var) : 1.0;
+		for (size_t i = 0; i < nex; i++) {
+			ds.x[i * (size_t)ds.width + slot] = float((score[ex_doc[i]] - tc.mu) / tc.sd);
+		}
+		tc.Resolve(col);
+		slot++;
+	}
+}
+
 inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &model,
                               const CancelCheck &cancelled = CancelCheck(), const TrainChunks *chunks = nullptr) {
 	TrainReport rep;
@@ -235,6 +354,7 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 	}
 
 	const uint64_t seed = (uint64_t)stmt.options.Num("SEED", 42);
+	FitTextCols(db, entity, model.features, ds, tr, binary, seed);
 	if (ToUpper(stmt.options.Str("ARCH", "mlp")) == "AUTO") {
 		bool have = false;
 		Statement chosen = stmt;

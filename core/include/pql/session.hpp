@@ -782,6 +782,13 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 	}
 
 	const std::string entity_up = ToUpper(stmt.entity_table);
+	const bool text = model ? !model->features.text_cols.empty() : stmt.options.Num("TEXT", 0) > 0.5;
+	std::set<std::string> text_parents;
+	for (const auto &fk : all_fks) {
+		if (text && Same(fk.child_table, stmt.entity_table) && !Same(fk.parent_table, stmt.entity_table)) {
+			text_parents.insert(ToUpper(fk.parent_table));
+		}
+	}
 
 	std::vector<const TableInfo *> to_load;
 	std::map<std::string, std::vector<size_t>> keep_of;
@@ -797,7 +804,7 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 				continue;
 			}
 			const std::string up = ToUpper(t.columns[c]);
-			bool needed = ty != ColType::CATEGORY || is_entity;
+			bool needed = ty != ColType::CATEGORY || is_entity || text_parents.count(ToUpper(t.name));
 			if (!needed && filter_cols.count(up)) {
 				needed = true;
 			}
