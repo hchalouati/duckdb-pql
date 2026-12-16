@@ -69,6 +69,7 @@ struct Frame {
 	std::string name;
 	std::vector<Column> columns;
 	size_t nrows = 0;
+	std::string primary_key;
 
 	int Find(const std::string &col) const {
 		for (size_t i = 0; i < columns.size(); i++) {

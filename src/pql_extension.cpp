@@ -164,6 +164,24 @@ public:
 				out.back().types.push_back(TypeFromName(chunk->GetValue(3, i).ToString()));
 			}
 		}
+		auto pk = Con().Query("SELECT schema_name, table_name, constraint_column_names FROM duckdb_constraints() "
+		                      "WHERE constraint_type = 'PRIMARY KEY'");
+		while (!pk->HasError()) {
+			auto chunk = pk->Fetch();
+			if (!chunk || chunk->size() == 0) {
+				break;
+			}
+			for (idx_t i = 0; i < chunk->size(); i++) {
+				const Value cols = chunk->GetValue(2, i);
+				for (auto &t : out) {
+					if (t.schema == chunk->GetValue(0, i).ToString() && t.name == chunk->GetValue(1, i).ToString()) {
+						for (auto &v : ListValue::GetChildren(cols)) {
+							t.primary_key.push_back(v.ToString());
+						}
+					}
+				}
+			}
+		}
 		return out;
 	}
 

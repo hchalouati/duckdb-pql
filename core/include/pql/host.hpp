@@ -17,6 +17,7 @@ struct TableInfo {
 	std::string name;
 	std::vector<std::string> columns;
 	std::vector<ColType> types;
+	std::vector<std::string> primary_key;
 };
 
 struct FkInfo {
