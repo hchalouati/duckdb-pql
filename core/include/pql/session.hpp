@@ -871,6 +871,9 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 			h.CheckInterrupt();
 			db.tables.push_back(schema_only ? EmptyFrame(*t, keep_of[up]) : h.reader().Load(*t, keep_of[up]));
 		}
+		if (t->primary_key.size() == 1) {
+			db.tables.back().primary_key = t->primary_key[0];
+		}
 		if (loaded) {
 			loaded->emplace_back(t->name, t->schema);
 		}
@@ -940,7 +943,10 @@ inline OutValue KeyValue(const Column &kc, size_t row) {
 }
 
 inline int EntityKeyColumn(const Database &db, const Frame &entity) {
-	int key_col = entity.Find("id");
+	int key_col = entity.primary_key.empty() ? -1 : entity.Find(entity.primary_key);
+	if (key_col < 0) {
+		key_col = entity.Find("id");
+	}
 	if (key_col < 0) {
 		std::string sing = entity.name;
 		if (sing.size() > 1 && (sing.back() == 's' || sing.back() == 'S')) {

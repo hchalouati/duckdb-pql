@@ -546,3 +546,20 @@ query I
 SELECT corr(p.prediction, m.happy) > 0.9 FROM pql_exec('PREDICT shoppers.happy FOR shoppers WHERE id > 2400 USING MODEL hp1') p JOIN shoppers m ON m.id = p.id;
 ----
 true
+
+# A key that no naming rule finds is still the entity's key when it is the primary key, also for a filtered PREDICT.
+statement ok
+CREATE TABLE laps (lapkey INTEGER PRIMARY KEY, ts TIMESTAMP, speed DOUBLE, gap DOUBLE);
+
+statement ok
+INSERT INTO laps SELECT 5000 - i, TIMESTAMP '2020-01-01' + INTERVAL '1 hour' * i, (i * 7) % 11, ((i * 7) % 11) * 3.0 FROM range(1, 2001) t(i);
+
+query I
+SELECT count(*) FROM pql_exec('TRAIN MODEL lapm PREDICT laps.gap FOR laps AT ts EXCLUDE (lapkey) OPTIONS (arch = ''gbdt'', trees = 20)');
+----
+1
+
+query I
+SELECT count(*) FROM pql_exec('PREDICT laps.gap FOR laps WHERE lapkey IN (3100, 3200, 4999) USING MODEL lapm') p JOIN laps l ON l.lapkey = p.lapkey AND l.ts = p.ts;
+----
+3
