@@ -43,7 +43,9 @@ inline void FitTextCols(const Database &db, const Frame &entity, FeatureSpec &sp
 		const double var = tr.size() > 1 ? (s2 - double(tr.size()) * lmu * lmu) / double(tr.size() - 1) : 0.0;
 		lsd = var > 1e-18 ? std::sqrt(var) : 1.0;
 	}
-	size_t slot = (size_t)spec.width - spec.text_cols.size();
+	const size_t first = (size_t)spec.width - spec.text_cols.size();
+	size_t slot = first;
+	std::vector<uint8_t> keep(spec.text_cols.size(), 0);
 	for (auto &tc : spec.text_cols) {
 		tc.frame = nullptr;
 		tc.via.clear();
@@ -129,6 +131,25 @@ inline void FitTextCols(const Database &db, const Frame &entity, FeatureSpec &sp
 		for (size_t d = 0; d < nd; d++) {
 			score[d] = TextDot(docs[d], tc.w.data() + fold[d] * kTextBuckets, tc.bias[fold[d]]);
 		}
+		// A name or a code scores near noise out of fold, since its fold model never saw it; such a column only adds noise.
+		double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, ndt = 0;
+		for (size_t d = 0; d < nd; d++) {
+			if (n[d] > 0) {
+				sx += score[d];
+				sy += y[d];
+				sxx += score[d] * score[d];
+				syy += y[d] * y[d];
+				sxy += score[d] * y[d];
+				ndt += 1;
+			}
+		}
+		const double cov = sxy - sx * sy / ndt, vx = sxx - sx * sx / ndt, vy = syy - sy * sy / ndt;
+		const double r = vx > 0 && vy > 0 ? cov / std::sqrt(vx * vy) : 0.0;
+		if (r * std::sqrt(ndt) < 3.0) {
+			slot++;
+			continue;
+		}
+		keep[(size_t)(&tc - spec.text_cols.data())] = 1;
 		double s1 = 0, s2 = 0;
 		for (size_t i : tr) {
 			s1 += score[ex_doc[i]];
@@ -143,6 +164,31 @@ inline void FitTextCols(const Database &db, const Frame &entity, FeatureSpec &sp
 		tc.Resolve(col);
 		slot++;
 	}
+	if (std::find(keep.begin(), keep.end(), 0) == keep.end()) {
+		return;
+	}
+	std::vector<size_t> cols;
+	for (size_t c = 0; c < (size_t)ds.width; c++) {
+		if (c < first || keep[c - first]) {
+			cols.push_back(c);
+		}
+	}
+	const size_t old_width = (size_t)ds.width;
+	for (size_t i = 0; i < nex; i++) {
+		for (size_t j = 0; j < cols.size(); j++) {
+			ds.x[i * cols.size() + j] = ds.x[i * old_width + cols[j]];
+		}
+	}
+	ds.x.resize(nex * cols.size());
+	ds.width = (int)cols.size();
+	std::vector<FeatureSpec::TextCol> kept;
+	for (size_t t = 0; t < spec.text_cols.size(); t++) {
+		if (keep[t]) {
+			kept.push_back(std::move(spec.text_cols[t]));
+		}
+	}
+	spec.text_cols = std::move(kept);
+	spec.ComputeWidth();
 }
 
 inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &model,

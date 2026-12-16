@@ -28,6 +28,8 @@ static Database MakeDb(uint32_t seed, size_t n_users = 400) {
 	Column plan = MakeCol("plan", ColType::CATEGORY, n_users);
 	Column churn = MakeCol("churned", ColType::BOOL, n_users);
 	Column bio = MakeCol("bio", ColType::CATEGORY, n_users);
+	Column nick = MakeCol("nick", ColType::CATEGORY, n_users);
+	static const char *syll[] = {"ka", "lo", "mi", "ne", "ru", "ta", "vo", "zi"};
 	std::vector<double> rate(n_users), anchor(n_users);
 	for (size_t i = 0; i < n_users; i++) {
 		uid.num[i] = double(i);
@@ -39,8 +41,10 @@ static Database MakeDb(uint32_t seed, size_t n_users = 400) {
 		churn.num[i] = (rate[i] < 0.4) != (i % 3 == 2) ? 1.0 : 0.0;
 		bio.code[i] = bio.dict.Intern(std::string(rate[i] < 0.4 ? "a quiet reader" : "a busy buyer") + " number " +
 		                              std::to_string(i));
+		nick.code[i] = nick.dict.Intern(std::string(syll[rng() % 8]) + syll[rng() % 8] + " " + syll[rng() % 8] + " " +
+		                                std::to_string(i));
 	}
-	users.columns = {uid, uts, ten, plan, churn, bio};
+	users.columns = {uid, uts, ten, plan, churn, bio, nick};
 	users.nrows = n_users;
 
 	std::vector<double> e_uid, e_ts, e_amt;
@@ -202,7 +206,8 @@ int main() {
 		Model off, on;
 		const TrainReport a = TrainModel(db, Parse("TRAIN MODEL a PREDICT users.churned FOR users OPTIONS (arch = 'gbdt', trees = 20)"), off);
 		const TrainReport b = TrainModel(db, Parse("TRAIN MODEL b PREDICT users.churned FOR users OPTIONS (arch = 'gbdt', trees = 20, text = 1)"), on);
-		if (on.features.text_cols.size() != 1 || !off.features.text_cols.empty() || !(b.val_metric > a.val_metric + 0.05)) {
+		if (on.features.text_cols.size() != 1 || on.features.text_cols[0].name != "bio" || !off.features.text_cols.empty() ||
+		    !(b.val_metric > a.val_metric + 0.05)) {
 			printf("   FAIL text: expected one text column lifting validation, got %zu and %.3f vs %.3f\n",
 			       on.features.text_cols.size(), b.val_metric, a.val_metric);
 			fails++;
