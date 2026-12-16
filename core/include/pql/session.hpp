@@ -810,7 +810,7 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 	}
 
 	const std::string entity_up = ToUpper(stmt.entity_table);
-	const bool text = model ? !model->features.text_cols.empty() : stmt.options.Num("TEXT", 0) > 0.5;
+	const bool text = model ? !model->features.text_cols.empty() : stmt.options.Num("TEXT", 1) > 0.5;
 	std::set<std::string> text_parents;
 	for (const auto &fk : all_fks) {
 		if (text && Same(fk.child_table, stmt.entity_table) && !Same(fk.parent_table, stmt.entity_table)) {

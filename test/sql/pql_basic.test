@@ -480,7 +480,7 @@ statement ok
 INSERT INTO elig SELECT i, i, TIMESTAMP '2020-01-01' + INTERVAL 1 HOUR * i, CASE WHEN hash(i) % 3 = 0 THEN 0 ELSE 1 END FROM range(1, 2001) t(i);
 
 query I
-SELECT val < 0.7 FROM pql_exec('TRAIN MODEL notext PREDICT elig.adult FOR elig AT ts OPTIONS (arch = ''gbdt'', trees = 30)');
+SELECT val < 0.7 FROM pql_exec('TRAIN MODEL notext PREDICT elig.adult FOR elig AT ts OPTIONS (arch = ''gbdt'', trees = 30, text = 0)');
 ----
 true
 

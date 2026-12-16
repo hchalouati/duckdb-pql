@@ -204,7 +204,7 @@ int main() {
 		db.tables.push_back(MakeDb(11).tables[0]);
 		db.BuildLinks({});
 		Model off, on;
-		const TrainReport a = TrainModel(db, Parse("TRAIN MODEL a PREDICT users.churned FOR users OPTIONS (arch = 'gbdt', trees = 20)"), off);
+		const TrainReport a = TrainModel(db, Parse("TRAIN MODEL a PREDICT users.churned FOR users OPTIONS (arch = 'gbdt', trees = 20, text = 0)"), off);
 		const TrainReport b = TrainModel(db, Parse("TRAIN MODEL b PREDICT users.churned FOR users OPTIONS (arch = 'gbdt', trees = 20, text = 1)"), on);
 		if (on.features.text_cols.size() != 1 || on.features.text_cols[0].name != "bio" || !off.features.text_cols.empty() ||
 		    !(b.val_metric > a.val_metric + 0.05)) {
