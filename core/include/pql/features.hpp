@@ -1130,6 +1130,151 @@ inline bool IsKeyColumn(const Database &db, const std::string &table, const std:
 	return false;
 }
 
+inline std::string HopFrameName(const std::string &child, const std::string &parent) {
+	return child + ">" + parent;
+}
+
+// A row of a child table also points at other parents (an attendance at an event, a purchase at an article). Each such
+// pair becomes a table of the child's rows carrying, as of the row's own time, how many rows each dated child of that
+// parent had before it, then the parent's numeric columns; the windowed aggregates then read it like any child.
+inline std::vector<std::string> AddHopFrames(Database &db, const std::string &entity_name,
+                                             const std::vector<std::string> &allow) {
+	const std::string E = ToUpper(entity_name);
+	const size_t kMaxCols = 16;
+	std::vector<std::string> owners {entity_name};
+	for (const Link &lk : db.links) {
+		if (ToUpper(lk.child_table) == E && ToUpper(lk.parent_table) != E) {
+			owners.push_back(lk.parent_table);
+		}
+	}
+	std::vector<Frame> made;
+	std::vector<ForeignKey> made_fks;
+	std::vector<std::string> names;
+	for (const std::string &owner : owners) {
+		const std::string X = ToUpper(owner);
+		for (const Link &l1 : db.links) {
+			if (ToUpper(l1.parent_table) != X || ToUpper(l1.child_table) == E || l1.child_key_col < 0 ||
+			    l1.parent_key_col < 0) {
+				continue;
+			}
+			const Frame &C = db.At(l1.child_table);
+			for (const Link &l2 : db.links) {
+				const std::string P = ToUpper(l2.parent_table);
+				if (ToUpper(l2.child_table) != ToUpper(C.name) || P == X || P == E ||
+				    l2.child_key_col == l1.child_key_col) {
+					continue;
+				}
+				const std::string name = HopFrameName(C.name, l2.parent_table);
+				if (std::find(names.begin(), names.end(), name) != names.end() || db.Find(name) >= 0) {
+					continue;
+				}
+				const Frame &P2 = db.At(l2.parent_table);
+				const std::vector<uint32_t> up = InvertLink(l2, C.nrows);
+				Frame f;
+				f.name = name;
+				f.nrows = C.nrows;
+				Column key = C.columns[(size_t)l1.child_key_col];
+				const std::string key_name = key.name;
+				f.columns.push_back(std::move(key));
+				if (l1.dated) {
+					Column at;
+					at.name = "at";
+					at.type = ColType::TIMESTAMP;
+					at.num.assign(C.nrows, 0.0);
+					at.valid.assign(C.nrows, 0);
+					at.code.assign(C.nrows, 0u);
+					for (size_t r = 0; r < C.nrows; r++) {
+						if (std::isfinite(l1.ctime[r])) {
+							at.num[r] = l1.ctime[r];
+							at.valid[r] = 1;
+						}
+					}
+					f.columns.push_back(std::move(at));
+					for (const Link &lg : db.links) {
+						if (f.columns.size() >= kMaxCols || ToUpper(lg.parent_table) != P || !lg.dated ||
+						    ToUpper(lg.child_table) == E) {
+							continue;
+						}
+						Column cnt;
+						cnt.name = lg.child_table + " before";
+						cnt.type = ColType::DOUBLE;
+						cnt.num.assign(C.nrows, 0.0);
+						cnt.valid.assign(C.nrows, 0);
+						cnt.code.assign(C.nrows, 0u);
+						ParallelFor(C.nrows, 4096, [&](size_t b, size_t e) {
+							for (size_t r = b; r < e; r++) {
+								const uint32_t p = up[r];
+								const double t = l1.ctime[r];
+								if (p == UINT32_MAX || !std::isfinite(t)) {
+									continue;
+								}
+								uint32_t lo = lg.Begin(p), hi = lg.End(p);
+								while (lo < hi) {
+									const uint32_t mid = lo + (hi - lo) / 2;
+									if (lg.Time(lg.flat[mid]) < t) {
+										lo = mid + 1;
+									} else {
+										hi = mid;
+									}
+								}
+								cnt.num[r] = double(lo - lg.Begin(p));
+								cnt.valid[r] = 1;
+							}
+						});
+						f.columns.push_back(std::move(cnt));
+					}
+				}
+				for (const Column &pc : P2.columns) {
+					if (f.columns.size() >= kMaxCols) {
+						break;
+					}
+					const std::string up_name = ToUpper(pc.name);
+					if (!pc.IsNumeric() || pc.type == ColType::TIMESTAMP || IsKeyColumn(db, P2.name, pc.name) ||
+					    up_name == ToUpper(key_name) || up_name == "AT") {
+						continue;
+					}
+					Column g;
+					g.name = pc.name;
+					g.type = pc.type;
+					g.num.assign(C.nrows, 0.0);
+					g.valid.assign(C.nrows, 0);
+					g.code.assign(C.nrows, 0u);
+					for (size_t r = 0; r < C.nrows; r++) {
+						const uint32_t p = up[r];
+						if (p != UINT32_MAX && pc.valid[p]) {
+							g.num[r] = pc.num[p];
+							g.valid[r] = 1;
+						}
+					}
+					f.columns.push_back(std::move(g));
+				}
+				if (f.columns.size() <= (l1.dated ? 2u : 1u)) {
+					continue;
+				}
+				names.push_back(name);
+				made_fks.push_back({name, key_name, l1.parent_table,
+				                    db.At(l1.parent_table).columns[(size_t)l1.parent_key_col].name});
+				made.push_back(std::move(f));
+			}
+		}
+	}
+	if (made.empty()) {
+		return names;
+	}
+	for (auto &f : made) {
+		db.tables.push_back(std::move(f));
+	}
+	for (auto &fk : made_fks) {
+		db.fks.push_back(fk);
+	}
+	std::vector<std::string> allow2 = allow;
+	if (!allow2.empty()) {
+		allow2.insert(allow2.end(), names.begin(), names.end());
+	}
+	db.BuildLinks(allow2);
+	return names;
+}
+
 inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const Statement &stmt, int anchor_col,
                                   int target_col, int max_mean_cols, int max_categories = 16,
                                   double train_cutoff = std::numeric_limits<double>::infinity(),

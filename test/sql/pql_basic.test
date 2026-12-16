@@ -498,3 +498,51 @@ query I
 SELECT min(p.prediction) FILTER (WHERE e.adult = 1) > max(p.prediction) FILTER (WHERE e.adult = 0) FROM pql_exec('PREDICT elig.adult FOR elig WHERE id > 1600 USING MODEL withtext') p JOIN elig e ON e.id = p.id;
 ----
 true
+
+# A shopper is happy when the goods they bought are good: two hops away, through the purchases to the goods.
+statement ok
+CREATE TABLE shoppers (id INTEGER PRIMARY KEY, joined TIMESTAMP);
+
+statement ok
+INSERT INTO shoppers SELECT i, TIMESTAMP '2020-01-01' + INTERVAL 1 HOUR * i FROM range(1, 3001) t(i);
+
+statement ok
+CREATE TABLE goods (id INTEGER PRIMARY KEY, quality DOUBLE);
+
+statement ok
+INSERT INTO goods SELECT i, (hash(i) % 100)::DOUBLE / 100 FROM range(1, 201) t(i);
+
+statement ok
+CREATE TABLE orders2 (id INTEGER PRIMARY KEY, shopper_id INTEGER REFERENCES shoppers(id), good_id INTEGER REFERENCES goods(id), ts TIMESTAMP);
+
+statement ok
+INSERT INTO orders2 SELECT row_number() OVER (), m, 1 + (hash(m * 31 + k) % 200)::INTEGER, TIMESTAMP '2019-01-01' + INTERVAL 1 HOUR * (m + k) FROM range(1, 3001) a(m), range(0, 5) b(k);
+
+statement ok
+CREATE TABLE moods AS SELECT m.id, m.joined, CASE WHEN avg(g.quality) > 0.5 THEN 1 ELSE 0 END AS happy FROM shoppers m JOIN orders2 b ON b.shopper_id = m.id JOIN goods g ON g.id = b.good_id GROUP BY m.id, m.joined;
+
+statement ok
+ALTER TABLE shoppers ADD COLUMN happy INTEGER;
+
+statement ok
+UPDATE shoppers SET happy = (SELECT happy FROM moods WHERE moods.id = shoppers.id);
+
+query I
+SELECT val < 0.7 FROM pql_exec('TRAIN MODEL hp0 PREDICT shoppers.happy FOR shoppers AT joined OPTIONS (arch = ''gbdt'', trees = 100)');
+----
+true
+
+query I
+SELECT val > 0.95 FROM pql_exec('TRAIN MODEL hp1 PREDICT shoppers.happy FOR shoppers AT joined OPTIONS (arch = ''gbdt'', trees = 100, hops = 1)');
+----
+true
+
+query I
+SELECT count(*) FROM pql_exec('EXPLAIN MODEL hp1') WHERE feature = 'orders2>goods.quality: mean all';
+----
+1
+
+query I
+SELECT corr(p.prediction, m.happy) > 0.9 FROM pql_exec('PREDICT shoppers.happy FOR shoppers WHERE id > 2400 USING MODEL hp1') p JOIN shoppers m ON m.id = p.id;
+----
+true
