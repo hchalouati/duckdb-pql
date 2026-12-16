@@ -112,7 +112,7 @@ struct MlpLearner : Learner {
 		const int width = ctx.features.width;
 		Init(width, (int)stmt.options.Num("HIDDEN", 64), seed);
 		std::vector<size_t> tr = ctx.train; // shuffled in place each epoch
-		const std::vector<uint8_t> frozen = SlotsWithoutTrainingHistory(ctx.features, ds, tr);
+		const std::vector<uint8_t> frozen = SlotsTrainingCannotInform(ctx.features, ds, tr);
 		auto zero_frozen = [&](float *w) {
 			for (int j = 0; j < hidden; j++) {
 				float *row = w + (size_t)j * (size_t)width;

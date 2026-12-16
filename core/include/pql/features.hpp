@@ -909,7 +909,7 @@ struct Dataset {
 	}
 };
 
-inline std::vector<uint8_t> SlotsWithoutTrainingHistory(const FeatureSpec &spec, const Dataset &ds,
+inline std::vector<uint8_t> SlotsTrainingCannotInform(const FeatureSpec &spec, const Dataset &ds,
                                                         const std::vector<size_t> &train) {
 	std::vector<uint8_t> frozen((size_t)spec.width, 0);
 	size_t k = spec.self_cols.size() + (spec.anchor_cycles ? (size_t)FeatureSpec::kCycleSlots : 0);
@@ -930,6 +930,20 @@ inline std::vector<uint8_t> SlotsWithoutTrainingHistory(const FeatureSpec &spec,
 			std::fill(frozen.begin() + (std::ptrdiff_t)k, frozen.begin() + (std::ptrdiff_t)(k + w), 1);
 		}
 		k += w;
+	}
+	if (train.empty()) {
+		return frozen;
+	}
+	std::vector<uint8_t> varies((size_t)spec.width, 0);
+	const float *first = ds.Row(train[0]);
+	for (size_t i : train) {
+		const float *row = ds.Row(i);
+		for (size_t j = 0; j < varies.size(); j++) {
+			varies[j] |= (uint8_t)(row[j] != first[j]);
+		}
+	}
+	for (size_t j = 0; j < varies.size(); j++) {
+		frozen[j] |= (uint8_t)!varies[j];
 	}
 	return frozen;
 }

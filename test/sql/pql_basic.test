@@ -563,3 +563,26 @@ query I
 SELECT count(*) FROM pql_exec('PREDICT laps.gap FOR laps WHERE lapkey IN (3100, 3200, 4999) USING MODEL lapm') p JOIN laps l ON l.lapkey = p.lapkey AND l.ts = p.ts;
 ----
 3
+
+# A network trained only on Thursdays gives the same answer on a Friday: a slot constant over training teaches nothing.
+statement ok
+CREATE TABLE weeks (wkey INTEGER PRIMARY KEY, ts TIMESTAMP, x DOUBLE, y DOUBLE);
+
+statement ok
+INSERT INTO weeks SELECT i, TIMESTAMP '1990-01-04' + INTERVAL '7 days' * i, (i * 7) % 11, ((i * 7) % 11) * 3.0 FROM range(0, 1500) t(i);
+
+statement ok
+INSERT INTO weeks SELECT 10000 + i, TIMESTAMP '1990-01-04' + INTERVAL '7 days' * (1500 + i), (i * 7) % 11, NULL FROM range(0, 40) t(i);
+
+statement ok
+INSERT INTO weeks SELECT 20000 + i, TIMESTAMP '1990-01-05' + INTERVAL '7 days' * (1500 + i), (i * 7) % 11, NULL FROM range(0, 40) t(i);
+
+query I
+SELECT count(*) FROM pql_exec('TRAIN MODEL wkm PREDICT weeks.y FOR weeks AT ts EXCLUDE (wkey) OPTIONS (arch = ''mlp'')');
+----
+1
+
+query I
+SELECT max(abs(a.prediction - b.prediction)) < 0.2 FROM pql_exec('PREDICT weeks.y FOR weeks WHERE wkey >= 10000 USING MODEL wkm') a JOIN pql_exec('PREDICT weeks.y FOR weeks WHERE wkey >= 10000 USING MODEL wkm') b ON b.wkey = a.wkey + 10000;
+----
+true
