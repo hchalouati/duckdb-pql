@@ -720,6 +720,34 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 			}
 		}
 	}
+	const bool hops = (model ? model->spec_stmt : stmt).options.Num("HOPS", 0) > 0.5;
+	if (hops) {
+		std::set<std::string> owners {ToUpper(stmt.entity_table)};
+		for (const auto &fk : all_fks) {
+			if (Same(fk.child_table, stmt.entity_table) && !Same(fk.parent_table, stmt.entity_table)) {
+				owners.insert(ToUpper(fk.parent_table));
+			}
+		}
+		std::set<std::string> more;
+		for (const auto &fk : all_fks) {
+			if (!owners.count(ToUpper(fk.parent_table)) || Same(fk.child_table, stmt.entity_table)) {
+				continue;
+			}
+			for (const auto &fk2 : all_fks) {
+				if (!Same(fk2.child_table, fk.child_table) || owners.count(ToUpper(fk2.parent_table)) ||
+				    Same(fk2.parent_table, stmt.entity_table)) {
+					continue;
+				}
+				more.insert(ToUpper(fk2.parent_table));
+				for (const auto &fk3 : all_fks) {
+					if (Same(fk3.parent_table, fk2.parent_table) && !Same(fk3.child_table, stmt.entity_table)) {
+						more.insert(ToUpper(fk3.child_table));
+					}
+				}
+			}
+		}
+		want.insert(more.begin(), more.end());
+	}
 	auto has_time = [&](const TableInfo &t) {
 		for (size_t i = 0; i < t.types.size(); i++) {
 			if (t.types[i] == ColType::TIMESTAMP) {
@@ -827,7 +855,7 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 
 	std::map<std::string, Frame> frames;
 	std::set<std::string> filtered;
-	if (!schema_only && PushdownApplies(stmt, model, opt, to_load, all_fks)) {
+	if (!schema_only && !hops && PushdownApplies(stmt, model, opt, to_load, all_fks)) {
 		LoadPushedDown(h, stmt, to_load, keep_of, all_fks, opt, frames, filtered);
 	}
 	Database db;
@@ -864,6 +892,9 @@ inline Database LoadDatabase(host::Host &h, const Statement &stmt, const Model *
 		}
 	}
 	db.BuildLinks(stmt.graph_tables);
+	if (hops) {
+		AddHopFrames(db, stmt.entity_table, stmt.graph_tables);
+	}
 	if (!filtered.empty() && (ClockedThroughFiltered(db, filtered) ||
 	                          (stmt.kind != StmtKind::PREDICT &&
 	                           !FillFullTimeMax(h, db, to_load, filtered, model->spec_stmt.target.target_table)))) {
@@ -957,6 +988,7 @@ public:
 
 	bool Plan() {
 		if (opt_.train_chunk_rows == 0 || stmt_.kind != StmtKind::TRAIN || stmt_.every.present ||
+		    stmt_.options.Num("HOPS", 0) > 0.5 ||
 		    !stmt_.graph_tables.empty() || ToUpper(stmt_.options.Str("ARCH", "mlp")) == "SAGE") {
 			return false;
 		}
