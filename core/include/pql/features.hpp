@@ -1590,7 +1590,7 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 			spec.label_entity = entity.name;
 		}
 	}
-	if (stmt.options.Num("TEXT", 0) > 0.5) {
+	if (stmt.options.Num("TEXT", 1) > 0.5) {
 		auto many_values = [&](const Column &c) {
 			std::vector<uint8_t> seen(c.dict.values.size(), 0);
 			size_t distinct = 0;
