@@ -471,13 +471,13 @@ statement ok
 CREATE TABLE studies (id INTEGER PRIMARY KEY, title VARCHAR);
 
 statement ok
-INSERT INTO studies SELECT i, (CASE WHEN hash(i) % 3 = 0 THEN 'a pediatric study of ' ELSE 'an adult trial on ' END) || (['heart', 'lung', 'skin', 'bone'])[(1 + hash(i * 7) % 4)::BIGINT] || ' number ' || i::VARCHAR FROM range(1, 2001) t(i);
+INSERT INTO studies SELECT i, (CASE WHEN (i * 7919) % 3 = 0 THEN 'a pediatric study of ' ELSE 'an adult trial on ' END) || ['heart', 'lung', 'skin', 'bone'][1 + (i * 31) % 4] || ' number ' || i::VARCHAR FROM range(1, 2001) t(i);
 
 statement ok
 CREATE TABLE elig (id INTEGER PRIMARY KEY, study_id INTEGER REFERENCES studies(id), ts TIMESTAMP, adult DOUBLE);
 
 statement ok
-INSERT INTO elig SELECT i, i, TIMESTAMP '2020-01-01' + INTERVAL 1 HOUR * i, CASE WHEN hash(i) % 3 = 0 THEN 0 ELSE 1 END FROM range(1, 2001) t(i);
+INSERT INTO elig SELECT i, i, TIMESTAMP '2020-01-01' + INTERVAL '1 hour' * i, CASE WHEN (i * 7919) % 3 = 0 THEN 0 ELSE 1 END FROM range(1, 2001) t(i);
 
 query I
 SELECT val < 0.7 FROM pql_exec('TRAIN MODEL notext PREDICT elig.adult FOR elig AT ts OPTIONS (arch = ''gbdt'', trees = 30, text = 0)');
@@ -504,19 +504,19 @@ statement ok
 CREATE TABLE shoppers (id INTEGER PRIMARY KEY, joined TIMESTAMP);
 
 statement ok
-INSERT INTO shoppers SELECT i, TIMESTAMP '2020-01-01' + INTERVAL 1 HOUR * i FROM range(1, 3001) t(i);
+INSERT INTO shoppers SELECT i, TIMESTAMP '2020-01-01' + INTERVAL '1 hour' * i FROM range(1, 3001) t(i);
 
 statement ok
 CREATE TABLE goods (id INTEGER PRIMARY KEY, quality DOUBLE);
 
 statement ok
-INSERT INTO goods SELECT i, (hash(i) % 100)::DOUBLE / 100 FROM range(1, 201) t(i);
+INSERT INTO goods SELECT i, ((i * 7919) % 100)::DOUBLE / 100 FROM range(1, 201) t(i);
 
 statement ok
 CREATE TABLE orders2 (id INTEGER PRIMARY KEY, shopper_id INTEGER REFERENCES shoppers(id), good_id INTEGER REFERENCES goods(id), ts TIMESTAMP);
 
 statement ok
-INSERT INTO orders2 SELECT row_number() OVER (), m, 1 + (hash(m * 31 + k) % 200)::INTEGER, TIMESTAMP '2019-01-01' + INTERVAL 1 HOUR * (m + k) FROM range(1, 3001) a(m), range(0, 5) b(k);
+INSERT INTO orders2 SELECT row_number() OVER (), m, 1 + ((m * 31 + k * 7919) % 200)::INTEGER, TIMESTAMP '2019-01-01' + INTERVAL '1 hour' * (m + k) FROM range(1, 3001) a(m), range(0, 5) b(k);
 
 statement ok
 CREATE TABLE moods AS SELECT m.id, m.joined, CASE WHEN avg(g.quality) > 0.5 THEN 1 ELSE 0 END AS happy FROM shoppers m JOIN orders2 b ON b.shopper_id = m.id JOIN goods g ON g.id = b.good_id GROUP BY m.id, m.joined;
