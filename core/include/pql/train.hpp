@@ -106,6 +106,7 @@ inline void FitTextCols(const Database &db, const Frame &entity, FeatureSpec &sp
 		ParallelFor(nd, 256, [&](size_t b, size_t e) {
 			for (size_t d = b; d < e; d++) {
 				TextVector(terms[d], tc.idf, docs[d]);
+				std::vector<uint32_t>().swap(terms[d]);
 				fold[d] = (uint8_t)(TextStringHash(FeatureSpec::TextCol::Text(col, codes[d])) % kTextFolds);
 			}
 		});
