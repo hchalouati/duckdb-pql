@@ -586,3 +586,31 @@ query I
 SELECT max(abs(a.prediction - b.prediction)) < 0.2 FROM pql_exec('PREDICT weeks.y FOR weeks WHERE wkey >= 10000 USING MODEL wkm') a JOIN pql_exec('PREDICT weeks.y FOR weeks WHERE wkey >= 10000 USING MODEL wkm') b ON b.wkey = a.wkey + 10000;
 ----
 true
+
+# A buyer is spiky when one payment dwarfs the others: mean, total, count and recency are equal, only the spread of the payments tells.
+statement ok
+CREATE TABLE buyers (id INTEGER PRIMARY KEY, joined TIMESTAMP, spiky INTEGER);
+
+statement ok
+INSERT INTO buyers SELECT i, TIMESTAMP '2020-01-01' + INTERVAL '1 hour' * i, ((i * 7919) % 13) % 2 FROM range(1, 3001) t(i);
+
+statement ok
+CREATE TABLE payments (id INTEGER PRIMARY KEY, buyer_id INTEGER REFERENCES buyers(id), amount DOUBLE, ts TIMESTAMP);
+
+statement ok
+INSERT INTO payments SELECT b.id * 10 + k, b.id, CASE WHEN b.spiky = 0 THEN 5.5 WHEN k = 0 THEN 46.0 ELSE 1.0 END, b.joined - INTERVAL '1 hour' * (10 - k) FROM buyers b, range(0, 10) t(k);
+
+query I
+SELECT val < 0.7 FROM pql_exec('TRAIN MODEL cs0 PREDICT buyers.spiky FOR buyers AT joined OPTIONS (arch = ''gbdt'', trees = 100)');
+----
+true
+
+query I
+SELECT val > 0.95 FROM pql_exec('TRAIN MODEL cs1 PREDICT buyers.spiky FOR buyers AT joined OPTIONS (arch = ''gbdt'', trees = 100, child_stats = 1)');
+----
+true
+
+query I
+SELECT count(*) FROM pql_exec('EXPLAIN MODEL cs1') WHERE feature = 'payments.amount: max all';
+----
+1

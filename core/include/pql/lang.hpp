@@ -518,7 +518,7 @@ struct Options {
 	// most common way to waste an afternoon.
 	static bool Known(const std::string &k) {
 		static const char *ok[] = {"EPOCHS", "HIDDEN",         "LR", "BATCH",      "SEED", "MEAN_COLS", "ARCH",
-		                           "LAYERS", "MAX_CATEGORIES", "L2", "LOG_TARGET", "TREES", "LEAVES", "SUBSAMPLE", "COLSAMPLE", "MIN_LEAF", "HUBER", "RECENCY", "REFIT", "AUTO_LOG", "AUTO_HUBER", "METRIC", "AUTO_SAMPLE", "SAME_INSTANT", "TEXT", "HOPS", nullptr};
+		                           "LAYERS", "MAX_CATEGORIES", "L2", "LOG_TARGET", "TREES", "LEAVES", "SUBSAMPLE", "COLSAMPLE", "MIN_LEAF", "HUBER", "RECENCY", "REFIT", "AUTO_LOG", "AUTO_HUBER", "METRIC", "AUTO_SAMPLE", "SAME_INSTANT", "TEXT", "HOPS", "CHILD_STATS", nullptr};
 		for (int i = 0; ok[i]; i++) {
 			if (k == ok[i]) {
 				return true;
@@ -1288,6 +1288,7 @@ private:
 		                               {"AUTO_SAMPLE", 0, 1e9},
 		                               {"SAME_INSTANT", 0, 1},
 		                               {"TEXT", 0, 1},
+		                               {"CHILD_STATS", 0, 1},
 		                               {"HOPS", 0, 1},
 		                               {nullptr, 0, 0}};
 		for (int i = 0; bounds[i].key; i++) {
