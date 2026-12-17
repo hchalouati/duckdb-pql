@@ -188,6 +188,8 @@ struct FeatureSpec {
 	// at prediction time by definition, and demand data is full of it.
 	bool anchor_cycles = false;
 	static const int kCycleSlots = 4;
+	bool child_stats = false;
+	static const int kChildStatSlots = 4;
 	int width = 0;
 
 	// count + recency per window, plus one mean per selected child column per window
@@ -327,6 +329,14 @@ struct FeatureSpec {
 					out.emplace_back(name + ": spacing of distinct times" + suffix, 1);
 				}
 			}
+			if (child_stats) {
+				for (const auto &mn : la.mean_names) {
+					out.emplace_back(name + "." + mn + ": last", 1);
+					out.emplace_back(name + "." + mn + ": spread all", 1);
+					out.emplace_back(name + "." + mn + ": max all", 1);
+					out.emplace_back(name + "." + mn + ": min all", 1);
+				}
+			}
 		}
 		for (const auto &h : label_hists) {
 			const std::string name = "past " + h.label + " by " + h.key;
@@ -354,7 +364,8 @@ struct FeatureSpec {
 	// Per window: a count, a within-window recency, the spacing of the events, and
 	// one mean and one total per selected child column. Plus one never-happened flag per link.
 	int PerLinkWidth(const LinkAgg &la) const {
-		return kNumWindows * (3 + 2 * (int)la.mean_cols.size() + (la.instants ? 2 : 0)) + 1;
+		return kNumWindows * (3 + 2 * (int)la.mean_cols.size() + (la.instants ? 2 : 0)) + 1 +
+		       (child_stats ? kChildStatSlots * (int)la.mean_cols.size() : 0);
 	}
 	void ComputeWidth() {
 		width = (int)self_cols.size();
@@ -498,6 +509,8 @@ struct AggCache {
 		// spread of the gaps inside any window is two lookups like everything else.
 		std::vector<float> pgap2;
 		std::vector<uint32_t> pdist;
+		std::vector<std::vector<double>> psq;                   // [mean col] running sum of squares
+		std::vector<std::vector<float>> pmax, pmin, plast;      // [mean col] running max, min, latest valid value
 	};
 	std::vector<LinkCache> links; // parallel to FeatureSpec::link_aggs
 	// Per label history: the labelled rows of each key in anchor order, with
@@ -625,6 +638,43 @@ inline AggCache BuildAggCache(const Database &db, const FeatureSpec &spec) {
 					cnt += ok;
 					ps[base + (i - b) + 1] = run;
 					pc[base + (i - b) + 1] = cnt;
+				}
+			}
+		}
+		if (spec.child_stats) {
+			const size_t nm = la.mean_cols.size();
+			lc.psq.assign(nm, {});
+			lc.pmax.assign(nm, {});
+			lc.pmin.assign(nm, {});
+			lc.plast.assign(nm, {});
+			for (size_t c = 0; c < nm; c++) {
+				const Column &vc = child.columns[(size_t)la.mean_cols[c]];
+				lc.psq[c].assign(total, 0.0);
+				lc.pmax[c].assign(total, 0.0f);
+				lc.pmin[c].assign(total, 0.0f);
+				lc.plast[c].assign(total, 0.0f);
+				for (size_t p = 0; p < nparents; p++) {
+					const uint32_t b = lk.Begin((uint32_t)p), e = lk.End((uint32_t)p);
+					const uint32_t base = lc.off[p];
+					double sq = 0.0;
+					float hi = 0.0f, lo = 0.0f, last = 0.0f;
+					bool any = false;
+					for (uint32_t i = b; i < e; i++) {
+						const uint32_t r = lk.flat[i];
+						if (vc.valid[r]) {
+							const float v = (float)vc.num[r];
+							sq += double(v) * double(v);
+							hi = any ? std::max(hi, v) : v;
+							lo = any ? std::min(lo, v) : v;
+							last = v;
+							any = true;
+						}
+						const size_t at = base + (i - b) + 1;
+						lc.psq[c][at] = sq;
+						lc.pmax[c][at] = hi;
+						lc.pmin[c][at] = lo;
+						lc.plast[c][at] = last;
+					}
 				}
 			}
 		}
@@ -789,6 +839,24 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
 		if (la.instants) {
 			for (int j = 0; j < 2 * kNumWindows; j++) {
 				out[k++] = inst[j];
+			}
+		}
+		if (spec.child_stats) {
+			const uint32_t base = lc.off[prow];
+			for (size_t mi = 0; mi < la.mean_cols.size(); mi++) {
+				const uint32_t m = lc.pcnt[mi][base + visible] - lc.pcnt[mi][base];
+				const double mu = mi < la.mean_mu.size() ? la.mean_mu[mi] : 0.0;
+				const double sd = mi < la.mean_sd.size() && la.mean_sd[mi] > 0.0 ? la.mean_sd[mi] : 1.0;
+				if (!m) {
+					k += (size_t)FeatureSpec::kChildStatSlots;
+					continue;
+				}
+				const double mean = double(lc.psum[mi][base + visible] - lc.psum[mi][base]) / double(m);
+				const double var = (lc.psq[mi][base + visible] - lc.psq[mi][base]) / double(m) - mean * mean;
+				out[k++] = float((lc.plast[mi][base + visible] - mu) / sd);
+				out[k++] = float(std::sqrt(var > 0.0 ? var : 0.0) / sd);
+				out[k++] = float((lc.pmax[mi][base + visible] - mu) / sd);
+				out[k++] = float((lc.pmin[mi][base + visible] - mu) / sd);
 			}
 		}
 	}
@@ -1604,6 +1672,7 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 			spec.label_entity = entity.name;
 		}
 	}
+	spec.child_stats = stmt.options.Num("CHILD_STATS", 0) > 0.5;
 	if (stmt.options.Num("TEXT", 1) > 0.5) {
 		auto many_values = [&](const Column &c) {
 			std::vector<uint8_t> seen(c.dict.values.size(), 0);
