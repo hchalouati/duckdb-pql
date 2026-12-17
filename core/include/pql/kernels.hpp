@@ -533,48 +533,44 @@ inline void BackThroughRelu(const float *D, const float *W, const float *H, floa
 // one accumulator per row: a single running sum makes the reduction a dependent
 // chain 'hidden' long, and at these sizes that latency, not the arithmetic, was
 // what the loop spent its time on.
-inline void OutputLayer(const float *H, const float *w, float bias, float *out, int B, int hidden) {
+template <int R>
+inline void OutputRows(const float *H, const float *w, float bias, float *out, int hidden) {
+#ifdef __clang__
+// Clang fused some lanes and not others, so a row's score depended on its place in the batch.
+#pragma clang fp contract(off)
+#endif
 	const int h4 = (hidden / 4) * 4;
-	int b = 0;
-	for (; b + 4 <= B; b += 4) {
-		float acc[4][4];
-		for (int x = 0; x < 4; x++) {
-			for (int y = 0; y < 4; y++) {
-				acc[x][y] = 0.0f;
-			}
-		}
-		for (int j = 0; j < h4; j += 4) {
-			for (int x = 0; x < 4; x++) {
-				const float *hr = H + (size_t)(b + x) * (size_t)hidden + j;
-				for (int y = 0; y < 4; y++) {
-					acc[x][y] += w[j + y] * hr[y];
-				}
-			}
-		}
-		for (int x = 0; x < 4; x++) {
-			float s = ((acc[x][0] + acc[x][1]) + (acc[x][2] + acc[x][3])) + bias;
-			const float *hr = H + (size_t)(b + x) * (size_t)hidden;
-			for (int j = h4; j < hidden; j++) {
-				s += w[j] * hr[j];
-			}
-			out[b + x] = s;
+	float acc[R][4];
+	for (int x = 0; x < R; x++) {
+		for (int y = 0; y < 4; y++) {
+			acc[x][y] = 0.0f;
 		}
 	}
-	for (; b < B; b++) {
-		const float *hr = H + (size_t)b * (size_t)hidden;
-		float a0 = bias, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-		int j = 0;
-		for (; j + 4 <= hidden; j += 4) {
-			a0 += w[j] * hr[j];
-			a1 += w[j + 1] * hr[j + 1];
-			a2 += w[j + 2] * hr[j + 2];
-			a3 += w[j + 3] * hr[j + 3];
+	for (int j = 0; j < h4; j += 4) {
+		for (int x = 0; x < R; x++) {
+			const float *hr = H + (size_t)x * (size_t)hidden + j;
+			for (int y = 0; y < 4; y++) {
+				acc[x][y] += w[j + y] * hr[y];
+			}
 		}
-		float s = (a0 + a1) + (a2 + a3);
-		for (; j < hidden; j++) {
+	}
+	for (int x = 0; x < R; x++) {
+		float s = ((acc[x][0] + acc[x][1]) + (acc[x][2] + acc[x][3])) + bias;
+		const float *hr = H + (size_t)x * (size_t)hidden;
+		for (int j = h4; j < hidden; j++) {
 			s += w[j] * hr[j];
 		}
-		out[b] = s;
+		out[x] = s;
+	}
+}
+
+inline void OutputLayer(const float *H, const float *w, float bias, float *out, int B, int hidden) {
+	int b = 0;
+	for (; b + 4 <= B; b += 4) {
+		OutputRows<4>(H + (size_t)b * (size_t)hidden, w, bias, out + b, hidden);
+	}
+	for (; b < B; b++) {
+		OutputRows<1>(H + (size_t)b * (size_t)hidden, w, bias, out + b, hidden);
 	}
 }
 

@@ -16,6 +16,10 @@ static Column MakeCol(const char *name, ColType t, size_t n) {
 
 // Build users + events. `couple` controls whether the future depends on the past;
 // with couple=false the future is independent, so any AUROC above chance means a leak.
+static bool SameBits(double a, double b) {
+	return std::memcmp(&a, &b, sizeof a) == 0;
+}
+
 static Database MakeDb(bool couple, uint32_t seed, size_t n_users = 600) {
 	std::mt19937 rng(seed);
 	std::uniform_real_distribution<double> U(0, 1);
@@ -927,6 +931,39 @@ int main() {
 		}
 		if (!stopped || CurrentHooks() != nullptr) {
 			printf("   FAIL: a refused allocation must stop training and the hooks must be uninstalled after\n");
+			fails++;
+		}
+	}
+
+	{
+		printf("== P. a row's network output does not depend on the rows batched with it\n");
+		std::mt19937 g(1);
+		std::normal_distribution<float> n;
+		size_t differ = 0, checked = 0;
+		for (int hidden : {30, 32, 64}) {
+			for (int B : {1, 3, 5, 16, 17, 100, 512}) {
+				const int K = 31;
+				std::vector<float> A((size_t)B * K), W((size_t)hidden * K), bias((size_t)hidden), w3((size_t)hidden);
+				for (auto *v : {&A, &W, &bias, &w3}) {
+					for (auto &x : *v) {
+						x = n(g);
+					}
+				}
+				std::vector<float> h((size_t)B * hidden), o((size_t)B), h1((size_t)hidden);
+				float o1 = 0;
+				MatMulNT(A.data(), W.data(), bias.data(), h.data(), B, K, hidden, true);
+				OutputLayer(h.data(), w3.data(), 0.3f, o.data(), B, hidden);
+				for (int b = 0; b < B; b++) {
+					MatMulNT(A.data() + (size_t)b * K, W.data(), bias.data(), h1.data(), 1, K, hidden, true);
+					OutputLayer(h1.data(), w3.data(), 0.3f, &o1, 1, hidden);
+					differ += std::memcmp(&o1, &o[(size_t)b], sizeof o1) != 0;
+					checked++;
+				}
+			}
+		}
+		printf("   %zu of %zu rows scored alone differ from the same row in a batch\n", differ, checked);
+		if (differ != 0) {
+			printf("   FAIL: a row's score must not depend on its batch\n");
 			fails++;
 		}
 	}
