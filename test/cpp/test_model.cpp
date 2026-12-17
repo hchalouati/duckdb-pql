@@ -1,5 +1,6 @@
 #include "pql/pql.hpp"
 #include <cstdio>
+#include <unistd.h>
 #include <random>
 using namespace pql;
 static const double DAY = 86400.0 * 1e6;
@@ -852,30 +853,61 @@ int main() {
 	}
 
 	{
-		printf("== O. feature building announces its matrix and can be interrupted\n");
 		Database db = MakeDb(true, 7);
-		auto st = Parse("TRAIN MODEL m PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS "
-		                "OPTIONS (arch = 'gbdt', trees = 5)");
-		size_t checkpoints = 0, matrix_bytes = 0;
-		StatementHooks hooks {[&]() { checkpoints++; },
-		                      [&](size_t bytes, const char *what, bool) {
-			                      if (std::string(what) == "feature matrix") {
-				                      matrix_bytes = std::max(matrix_bytes, bytes);
-			                      }
-		                      }};
-		Model m;
-		TrainReport rep;
-		{
-			ScopedHooks scoped(hooks);
-			rep = TrainModel(db, st, m);
-		}
+		const auto st = Parse("TRAIN MODEL m PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS "
+		                      "OPTIONS (arch = 'gbdt', trees = 5)");
 		const size_t rows = db.At("users").nrows;
+		auto announced = [&](const Statement &stmt, const MatrixSpill &spill, size_t &in_ram, size_t &on_file,
+		                     size_t &checkpoints) {
+			StatementHooks hooks {[&]() { checkpoints++; }, [&](size_t bytes, const char *what, bool on_disk) {
+				                      if (std::string(what) == "feature matrix") {
+					                      size_t &slot = on_disk ? on_file : in_ram;
+					                      slot = std::max(slot, bytes);
+				                      }
+			                      }};
+			ScopedHooks scoped(hooks);
+			Model m;
+			return TrainModel(db, stmt, m, CancelCheck(), nullptr, spill);
+		};
+
+		printf("== O1. feature building announces its matrix and checks in with the host\n");
+		size_t in_ram = 0, on_file = 0, checkpoints = 0;
+		const TrainReport rep = announced(st, MatrixSpill(), in_ram, on_file, checkpoints);
 		printf("   %zu checkpoints, feature matrix announced as %zu bytes for %zu rows x %d features\n", checkpoints,
-		       matrix_bytes, rows, rep.width);
-		if (checkpoints == 0 || matrix_bytes < rows * (size_t)rep.width * sizeof(float)) {
+		       in_ram, rows, rep.width);
+		if (checkpoints == 0 || in_ram < rows * (size_t)rep.width * sizeof(float)) {
 			printf("   FAIL: expected checkpoints and a matrix of at least rows x width floats\n");
 			fails++;
 		}
+
+		printf("== O2. with EVERY the announced matrix covers one row per entity and anchor\n");
+		size_t every_bytes = 0, unused = 0;
+		const TrainReport every =
+		    announced(Parse("TRAIN MODEL m PREDICT COUNT(events) FOR users EVERY 30 DAYS HORIZON 30 DAYS "
+		                    "OPTIONS (arch = 'gbdt', trees = 3)"),
+		              MatrixSpill(), every_bytes, unused, checkpoints);
+		const size_t every_rows = every.n_train + every.n_val + every.n_test;
+		printf("   %zu examples from %zu users, feature matrix announced as %zu bytes\n", every_rows, rows, every_bytes);
+		if (every_rows <= rows || every_bytes < every_rows * (size_t)every.width * sizeof(float)) {
+			printf("   FAIL: the announcement must cover every example\n");
+			fails++;
+		}
+
+		printf("== O3. a spilled matrix is announced as file space, not memory\n");
+		char tmpl[] = "/tmp/pql-model-test-XXXXXX";
+		const char *dir = mkdtemp(tmpl);
+		size_t spill_ram = 0, spill_file = 0;
+		if (dir) {
+			announced(st, MatrixSpill {dir, 1}, spill_ram, spill_file, checkpoints);
+			rmdir(dir);
+		}
+		printf("   %zu bytes announced in memory, %zu on file\n", spill_ram, spill_file);
+		if (!dir || spill_file < rows * (size_t)rep.width * sizeof(float) || spill_ram >= spill_file) {
+			printf("   FAIL: the matrix must be announced on file\n");
+			fails++;
+		}
+
+		printf("== O4. a refused allocation stops training and the hooks are removed after\n");
 		StatementHooks refuse {[]() {}, [](size_t, const char *what, bool) {
 			                       if (std::string(what) == "feature matrix") {
 				                       throw std::runtime_error("over budget");
@@ -891,46 +923,8 @@ int main() {
 				stopped = true;
 			}
 		}
-		size_t every_bytes = 0;
-		StatementHooks every_hooks {[]() {}, [&](size_t bytes, const char *what, bool) {
-			                            if (std::string(what) == "feature matrix") {
-				                            every_bytes = std::max(every_bytes, bytes);
-			                            }
-		                            }};
-		TrainReport every;
-		{
-			ScopedHooks scoped(every_hooks);
-			Model m4;
-			every = TrainModel(db,
-			                   Parse("TRAIN MODEL m PREDICT COUNT(events) FOR users EVERY 30 DAYS HORIZON 30 DAYS "
-			                         "OPTIONS (arch = 'gbdt', trees = 3)"),
-			                   m4);
-		}
-		const size_t every_rows = every.n_train + every.n_val + every.n_test;
-		printf("   EVERY: %zu examples from %zu users, feature matrix announced as %zu bytes\n", every_rows, rows,
-		       every_bytes);
-		if (every_rows <= rows || every_bytes < every_rows * (size_t)every.width * sizeof(float)) {
-			printf("   FAIL: with EVERY the announced matrix must cover one row per user and anchor\n");
-			fails++;
-		}
-		size_t in_ram = 0, on_file = 0;
-		StatementHooks split {[]() {}, [&](size_t bytes, const char *what, bool on_disk) {
-			                      if (std::string(what) == "feature matrix") {
-				                      (on_disk ? on_file : in_ram) = bytes;
-			                      }
-		                      }};
-		{
-			ScopedHooks scoped(split);
-			Model m3;
-			TrainModel(db, st, m3, CancelCheck(), nullptr, MatrixSpill {"/tmp", 1});
-		}
-		printf("   spilled: %zu bytes announced in memory, %zu on file\n", in_ram, on_file);
-		if (on_file < rows * (size_t)rep.width * sizeof(float) || in_ram >= on_file) {
-			printf("   FAIL: a spilled matrix must be announced on file, not in memory\n");
-			fails++;
-		}
 		if (!stopped || CurrentHooks() != nullptr) {
-			printf("   FAIL: a refused allocation must stop training and the hooks must be uninstalled after\n");
+			printf("   FAIL: training went on, or the hooks stayed installed\n");
 			fails++;
 		}
 	}

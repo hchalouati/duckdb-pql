@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -14,6 +15,7 @@ namespace pql {
 struct MatrixSpill {
 	std::string dir;
 	size_t over_bytes = 0;
+	std::string prefix = "pql-matrix-";
 };
 
 class FloatBuffer {
@@ -139,7 +141,7 @@ private:
 			throw std::runtime_error("pql: the training matrix is over the spill threshold but no spill directory "
 			                         "is set");
 		}
-		std::string path = spill_.dir + "/pql-matrix-XXXXXX";
+		std::string path = spill_.dir + "/" + spill_.prefix + "XXXXXX";
 		const int fd = mkstemp(&path[0]);
 		if (fd < 0) {
 			throw std::runtime_error("pql: cannot create a training matrix file in '" + spill_.dir +
@@ -154,12 +156,22 @@ private:
 		return fd;
 	}
 
+	// Reserving the blocks makes a full disk fail here rather than raise SIGBUS on the first write to the page.
 	static int Allocate(int fd, size_t bytes) {
-#ifdef __linux__
-		// Reserving the blocks makes a full disk fail here rather than raise SIGBUS on the first write to the page.
-		return posix_fallocate(fd, 0, (off_t)bytes);
-#else
+#ifdef __APPLE__
+		struct stat st;
+		if (fstat(fd, &st) != 0) {
+			return errno;
+		}
+		if ((off_t)bytes > st.st_size) {
+			fstore_t store {F_ALLOCATEALL, F_PEOFPOSMODE, 0, (off_t)bytes - st.st_size, 0};
+			if (fcntl(fd, F_PREALLOCATE, &store) != 0) {
+				return errno;
+			}
+		}
 		return ftruncate(fd, (off_t)bytes) == 0 ? 0 : errno;
+#else
+		return posix_fallocate(fd, 0, (off_t)bytes);
 #endif
 	}
 
