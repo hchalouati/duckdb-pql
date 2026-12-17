@@ -191,8 +191,8 @@ inline void FitTextCols(const Database &db, const Frame &entity, FeatureSpec &sp
 	spec.ComputeWidth();
 }
 
-inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &model,
-                              const CancelCheck &cancelled = CancelCheck(), const TrainChunks *chunks = nullptr) {
+inline TrainReport TrainModelOnce(const Database &db, const Statement &stmt, Model &model,
+                                  const CancelCheck &cancelled = CancelCheck(), const TrainChunks *chunks = nullptr) {
 	TrainReport rep;
 	const Frame &entity = db.At(stmt.entity_table);
 	const int anchor_col = ResolveAnchorColumn(entity, stmt);
@@ -479,6 +479,40 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 		}
 	}
 	return rep;
+}
+
+// With ARCH = 'auto' and AUTO_STATS, the model is built with and without
+// CHILD_STATS and validation keeps one: the extra columns help some tasks and
+// only add noise on others.
+inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &model,
+                              const CancelCheck &cancelled = CancelCheck(), const TrainChunks *chunks = nullptr) {
+	const bool choose_stats = ToUpper(stmt.options.Str("ARCH", "mlp")) == "AUTO" &&
+	                          !stmt.options.Has("CHILD_STATS") && stmt.options.Num("AUTO_STATS", 0) > 0.5;
+	if (!choose_stats) {
+		return TrainModelOnce(db, stmt, model, cancelled, chunks);
+	}
+	TrainReport best;
+	bool have = false;
+	for (int on = 0; on <= 1; on++) {
+		Statement s = stmt;
+		s.options.kv["CHILD_STATS"].kind = Literal::Kind::NUMBER;
+		s.options.kv["CHILD_STATS"].number = on;
+		Model m;
+		m.name = model.name;
+		m.spec_stmt = model.spec_stmt;
+		m.table_schemas = model.table_schemas;
+		TrainReport r = TrainModelOnce(db, s, m, cancelled, chunks);
+		const bool higher = r.metric_name == "auroc";
+		const bool better = !std::isnan(r.val_metric) &&
+		                    (!have || std::isnan(best.val_metric) ||
+		                     (higher ? r.val_metric > best.val_metric : r.val_metric < best.val_metric));
+		if (!have || better) {
+			model = std::move(m);
+			best = r;
+			have = true;
+		}
+	}
+	return best;
 }
 
 inline std::vector<Statement> AutoCandidates(const Statement &stmt, bool regression, bool log_allowed) {
