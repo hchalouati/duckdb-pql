@@ -17,6 +17,7 @@ struct SessionOptions {
 	size_t pushdown_max_keys = 100000;
 	size_t train_chunk_rows = 2000000;
 	size_t train_unindexed_chunk_rows = 5000000;
+	MatrixSpill spill;
 };
 
 namespace session {
@@ -989,7 +990,9 @@ public:
 			share = it->second;
 			return true;
 		};
-		chunks_.collect = [this](const FeatureSpec &spec, int anchor_col) { return Collect(spec, anchor_col); };
+		chunks_.collect = [this](const FeatureSpec &spec, int anchor_col, const MatrixSpill &spill) {
+			return Collect(spec, anchor_col, spill);
+		};
 	}
 
 	bool Plan() {
@@ -1130,7 +1133,7 @@ private:
 		}
 	}
 
-	Dataset Collect(const FeatureSpec &spec, int anchor_col) {
+	Dataset Collect(const FeatureSpec &spec, int anchor_col, const MatrixSpill &spill) {
 		const std::string eup = ToUpper(stmt_.entity_table);
 		Frame &entity = base_.tables[(size_t)base_.Find(stmt_.entity_table)];
 		const size_t n = entity.nrows;
@@ -1150,6 +1153,7 @@ private:
 		}
 		parts = std::max<size_t>(1, std::min(parts, std::max<size_t>(1, n)));
 		Dataset out;
+		out.x = FloatBuffer(spill);
 		out.width = spec.width;
 		for (size_t k = 0; k < parts; k++) {
 			std::vector<uint8_t> mask(n, 0);
@@ -1203,7 +1207,7 @@ private:
 				part.full_time_max[kv.first] = kv.second;
 			}
 			const AggCache cache = BuildAggCache(part, spec);
-			Dataset piece = CollectExamples(part, stmt_, spec, cache, anchor_col, true, &mask);
+			Dataset piece = CollectExamples(part, stmt_, spec, cache, anchor_col, true, &mask, spill);
 			out.examples.insert(out.examples.end(), piece.examples.begin(), piece.examples.end());
 			out.x.Append(piece.x.Data(), piece.x.Size());
 			out.censored += piece.censored;
@@ -1362,11 +1366,11 @@ private:
 		TrainReport rep;
 		ChunkedTrain chunked(h_, stmt, opt_);
 		if (chunked.Plan() && chunked.LoadBase(&loaded)) {
-			rep = TrainModel(chunked.Base(), stmt, model, Cancel(), &chunked.Chunks());
+			rep = TrainModel(chunked.Base(), stmt, model, Cancel(), &chunked.Chunks(), opt_.spill);
 		} else {
 			loaded.clear();
 			Database db = LoadDatabase(h_, stmt, nullptr, opt_, false, &loaded);
-			rep = TrainModel(db, stmt, model, Cancel());
+			rep = TrainModel(db, stmt, model, Cancel(), nullptr, opt_.spill);
 		}
 		model.table_schemas = loaded;
 		h_.models().Put(std::move(model), rep);

@@ -1743,9 +1743,11 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 // of the statement's own filter.
 inline Dataset CollectExamples(const Database &db, const Statement &stmt, const FeatureSpec &spec,
                                const AggCache &cache, int anchor_col, bool need_labels,
-                               const std::vector<uint8_t> *only_rows = nullptr) {
+                               const std::vector<uint8_t> *only_rows = nullptr,
+                               const MatrixSpill &spill = MatrixSpill()) {
 	const Frame &entity = db.At(stmt.entity_table);
 	Dataset ds;
+	ds.x = FloatBuffer(spill);
 	ds.width = spec.width;
 	// Bound the buffer up front: at most one row per entity.
 	size_t at_most = entity.nrows;

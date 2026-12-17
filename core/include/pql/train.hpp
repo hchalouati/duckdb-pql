@@ -17,7 +17,7 @@ struct TrainChunks {
 	std::function<void(double train_cutoff)> prepare;
 	MomentsSource moments;
 	TieSource ties;
-	std::function<Dataset(const FeatureSpec &spec, int anchor_col)> collect;
+	std::function<Dataset(const FeatureSpec &spec, int anchor_col, const MatrixSpill &spill)> collect;
 };
 
 inline void RefitOnValidation(const Database &db, const Frame &entity, const Statement &chosen, Model &model,
@@ -192,7 +192,8 @@ inline void FitTextCols(const Database &db, const Frame &entity, FeatureSpec &sp
 }
 
 inline TrainReport TrainModelOnce(const Database &db, const Statement &stmt, Model &model,
-                                  const CancelCheck &cancelled = CancelCheck(), const TrainChunks *chunks = nullptr) {
+                                  const CancelCheck &cancelled = CancelCheck(), const TrainChunks *chunks = nullptr,
+                                  const MatrixSpill &spill = MatrixSpill()) {
 	TrainReport rep;
 	const Frame &entity = db.At(stmt.entity_table);
 	const int anchor_col = ResolveAnchorColumn(entity, stmt);
@@ -268,10 +269,10 @@ inline TrainReport TrainModelOnce(const Database &db, const Statement &stmt, Mod
 	                                chunks ? &chunks->moments : nullptr, chunks ? &chunks->ties : nullptr);
 	Dataset ds;
 	if (chunks) {
-		ds = chunks->collect(model.features, anchor_col);
+		ds = chunks->collect(model.features, anchor_col, spill);
 	} else {
 		const AggCache cache = BuildAggCache(db, model.features);
-		ds = CollectExamples(db, stmt, model.features, cache, anchor_col, true);
+		ds = CollectExamples(db, stmt, model.features, cache, anchor_col, true, nullptr, spill);
 	}
 	if (ds.examples.empty()) {
 		if (ds.censored > 0) {
@@ -485,11 +486,12 @@ inline TrainReport TrainModelOnce(const Database &db, const Statement &stmt, Mod
 // CHILD_STATS and validation keeps one: the extra columns help some tasks and
 // only add noise on others.
 inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &model,
-                              const CancelCheck &cancelled = CancelCheck(), const TrainChunks *chunks = nullptr) {
+                              const CancelCheck &cancelled = CancelCheck(), const TrainChunks *chunks = nullptr,
+                              const MatrixSpill &spill = MatrixSpill()) {
 	const bool choose_stats = ToUpper(stmt.options.Str("ARCH", "mlp")) == "AUTO" &&
 	                          !stmt.options.Has("CHILD_STATS") && stmt.options.Num("AUTO_STATS", 0) > 0.5;
 	if (!choose_stats) {
-		return TrainModelOnce(db, stmt, model, cancelled, chunks);
+		return TrainModelOnce(db, stmt, model, cancelled, chunks, spill);
 	}
 	TrainReport best;
 	bool have = false;
@@ -501,7 +503,7 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 		m.name = model.name;
 		m.spec_stmt = model.spec_stmt;
 		m.table_schemas = model.table_schemas;
-		TrainReport r = TrainModelOnce(db, s, m, cancelled, chunks);
+		TrainReport r = TrainModelOnce(db, s, m, cancelled, chunks, spill);
 		const bool higher = r.metric_name == "auroc";
 		const bool better = !std::isnan(r.val_metric) &&
 		                    (!have || std::isnan(best.val_metric) ||
