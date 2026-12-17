@@ -887,6 +887,28 @@ int main() {
 				stopped = true;
 			}
 		}
+		size_t every_bytes = 0;
+		StatementHooks every_hooks {[]() {}, [&](size_t bytes, const char *what, bool) {
+			                            if (std::string(what) == "feature matrix") {
+				                            every_bytes = std::max(every_bytes, bytes);
+			                            }
+		                            }};
+		TrainReport every;
+		{
+			ScopedHooks scoped(every_hooks);
+			Model m4;
+			every = TrainModel(db,
+			                   Parse("TRAIN MODEL m PREDICT COUNT(events) FOR users EVERY 30 DAYS HORIZON 30 DAYS "
+			                         "OPTIONS (arch = 'gbdt', trees = 3)"),
+			                   m4);
+		}
+		const size_t every_rows = every.n_train + every.n_val + every.n_test;
+		printf("   EVERY: %zu examples from %zu users, feature matrix announced as %zu bytes\n", every_rows, rows,
+		       every_bytes);
+		if (every_rows <= rows || every_bytes < every_rows * (size_t)every.width * sizeof(float)) {
+			printf("   FAIL: with EVERY the announced matrix must cover one row per user and anchor\n");
+			fails++;
+		}
 		size_t in_ram = 0, on_file = 0;
 		StatementHooks split {[]() {}, [&](size_t bytes, const char *what, bool on_disk) {
 			                      if (std::string(what) == "feature matrix") {

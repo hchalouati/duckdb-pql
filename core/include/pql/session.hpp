@@ -1155,6 +1155,9 @@ private:
 		Dataset out;
 		out.x = FloatBuffer(spill);
 		out.width = spec.width;
+		if (parts > 1) {
+			ReserveExamples(out, n, spill);
+		}
 		for (size_t k = 0; k < parts; k++) {
 			std::vector<uint8_t> mask(n, 0);
 			std::fill(mask.begin() + (ptrdiff_t)(n * k / parts), mask.begin() + (ptrdiff_t)(n * (k + 1) / parts), 1);

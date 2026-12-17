@@ -1741,6 +1741,17 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 // the entity row and rows without one are skipped.
 // `only_rows`, when given, restricts the entity rows to those it marks, on top
 // of the statement's own filter.
+inline void ReserveExamples(Dataset &ds, size_t rows, const MatrixSpill &spill) {
+	const size_t matrix_bytes = rows * (size_t)ds.width * sizeof(float);
+	const bool to_file = spill.over_bytes > 0 && matrix_bytes > spill.over_bytes;
+	WillAllocate(rows * sizeof(Example) + (to_file ? 0 : matrix_bytes), "feature matrix");
+	if (to_file) {
+		WillAllocate(matrix_bytes, "feature matrix", true);
+	}
+	ds.examples.reserve(rows);
+	ds.x.Reserve(rows * (size_t)ds.width);
+}
+
 inline Dataset CollectExamples(const Database &db, const Statement &stmt, const FeatureSpec &spec,
                                const AggCache &cache, int anchor_col, bool need_labels,
                                const std::vector<uint8_t> *only_rows = nullptr,
@@ -1749,20 +1760,6 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 	Dataset ds;
 	ds.x = FloatBuffer(spill);
 	ds.width = spec.width;
-	// Bound the buffer up front: at most one row per entity.
-	size_t at_most = entity.nrows;
-	if (only_rows) {
-		at_most = (size_t)std::count(only_rows->begin(), only_rows->end(), (uint8_t)1);
-	}
-	const size_t matrix_bytes = at_most * (size_t)spec.width * sizeof(float);
-	const bool to_file = spill.over_bytes > 0 && matrix_bytes > spill.over_bytes;
-	WillAllocate(at_most * sizeof(Example) + (to_file ? 0 : matrix_bytes), "feature matrix");
-	if (to_file) {
-		WillAllocate(matrix_bytes, "feature matrix", true);
-	}
-	ds.examples.reserve(at_most);
-	ds.x.Reserve(at_most * (size_t)spec.width);
-
 	int target_link = -1, value_col = -1;
 	const bool forecast = IsForecast(stmt.target.kind);
 	if (forecast && stmt.target.target_table != "*") {
@@ -1847,6 +1844,12 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 			}
 		}
 	}
+	size_t at_most = entity.nrows;
+	if (only_rows) {
+		at_most = (size_t)std::count(only_rows->begin(), only_rows->end(), (uint8_t)1);
+	}
+	at_most *= std::max<size_t>(1, generated.size());
+	ReserveExamples(ds, at_most, spill);
 	size_t censored = 0;
 	size_t no_anchor = 0;
 	std::vector<float> feat;
