@@ -614,3 +614,14 @@ query I
 SELECT count(*) FROM pql_exec('EXPLAIN MODEL cs1') WHERE feature = 'payments.amount: max all';
 ----
 1
+
+# With ARCH = 'auto' and AUTO_STATS, validation keeps the child statistics when they are what tells the classes apart.
+query I
+SELECT val > 0.95 FROM pql_exec('TRAIN MODEL cs2 PREDICT buyers.spiky FOR buyers AT joined OPTIONS (arch = ''auto'', auto_stats = 1, trees = 100)');
+----
+true
+
+query I
+SELECT count(*) FROM pql_exec('EXPLAIN MODEL cs2') WHERE feature = 'payments.amount: max all';
+----
+1

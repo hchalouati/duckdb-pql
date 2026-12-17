@@ -1072,6 +1072,7 @@ public:
 private:
 	void Prepare(double cutoff) {
 		const bool bounded = std::isfinite(cutoff);
+		moments_.clear();
 		for (const auto &kv : infos_) {
 			const std::string &up = kv.first;
 			uint64_t row = 0;
