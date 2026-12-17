@@ -21,9 +21,12 @@ struct Prediction {
 // anchor and horizon so a PREDICT that omits them still lines up; anything the
 // caller does restate must match, or the features would be built differently
 // from how they were learned.
+constexpr size_t kPredictSliceRows = 65536;
+
 inline std::vector<Prediction> RunPredict(const Database &db, const Model &model, const Statement &stmt,
                                           const CancelCheck &cancelled = CancelCheck(),
-                                          const std::vector<uint8_t> *only_rows = nullptr) {
+                                          const std::vector<uint8_t> *only_rows = nullptr,
+                                          size_t slice_rows = kPredictSliceRows) {
 	const Frame &entity = db.At(stmt.entity_table);
 	Statement eff = stmt;
 	if (eff.anchor.name.empty() && !eff.anchor_is_literal) {
@@ -78,15 +81,16 @@ inline std::vector<Prediction> RunPredict(const Database &db, const Model &model
 	FeatureSpec spec = model.features;
 	spec.Rebind(db, entity);
 	const AggCache cache = BuildAggCache(db, spec);
-	Dataset ds = CollectExamples(db, eff, spec, cache, anchor_col, false, only_rows);
-	if (cancelled) {
-		cancelled();
+	if (!model.learner->ScoresRowsAlone() || slice_rows == 0) {
+		slice_rows = std::max<size_t>(1, entity.nrows);
 	}
 	std::vector<Prediction> out;
-	out.reserve(ds.examples.size());
-	// Through the same batched path training scored with, rather than a row at a
-	// time.
-	{
+	for (size_t first = 0; first < entity.nrows; first += slice_rows) {
+		const Dataset ds =
+		    CollectExamples(db, eff, spec, cache, anchor_col, false, only_rows, MatrixSpill(), first, first + slice_rows);
+		if (cancelled) {
+			cancelled();
+		}
 		std::vector<size_t> all(ds.examples.size());
 		for (size_t i = 0; i < all.size(); i++) {
 			all[i] = i;

@@ -1755,8 +1755,11 @@ inline void ReserveExamples(Dataset &ds, size_t rows, const MatrixSpill &spill) 
 inline Dataset CollectExamples(const Database &db, const Statement &stmt, const FeatureSpec &spec,
                                const AggCache &cache, int anchor_col, bool need_labels,
                                const std::vector<uint8_t> *only_rows = nullptr,
-                               const MatrixSpill &spill = MatrixSpill()) {
+                               const MatrixSpill &spill = MatrixSpill(), size_t first_row = 0,
+                               size_t end_row = std::numeric_limits<size_t>::max()) {
 	const Frame &entity = db.At(stmt.entity_table);
+	end_row = std::min(end_row, entity.nrows);
+	first_row = std::min(first_row, end_row);
 	Dataset ds;
 	ds.x = FloatBuffer(spill);
 	ds.width = spec.width;
@@ -1844,16 +1847,19 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 			}
 		}
 	}
-	size_t at_most = entity.nrows;
+	size_t at_most = end_row - first_row;
 	if (only_rows) {
-		at_most = (size_t)std::count(only_rows->begin(), only_rows->end(), (uint8_t)1);
+		const size_t covered = std::min(end_row, only_rows->size());
+		at_most = covered > first_row ? (size_t)std::count(only_rows->begin() + (ptrdiff_t)first_row,
+		                                                   only_rows->begin() + (ptrdiff_t)covered, (uint8_t)1)
+		                              : 0;
 	}
 	at_most *= std::max<size_t>(1, generated.size());
 	ReserveExamples(ds, at_most, spill);
 	size_t censored = 0;
 	size_t no_anchor = 0;
 	std::vector<float> feat;
-	for (size_t r = 0; r < entity.nrows; r++) {
+	for (size_t r = first_row; r < end_row; r++) {
 		if ((r & 4095) == 0) {
 			Checkpoint();
 		}

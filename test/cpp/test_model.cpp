@@ -968,6 +968,49 @@ int main() {
 		}
 	}
 
+	{
+		printf("== R. PREDICT scored by slices of entities matches scoring all at once\n");
+		Database db = MakeDb(true, 11, 3000);
+		const char *archs[] = {"mlp", "gbdt", "auto", "sage"};
+		for (const char *arch : archs) {
+			Model m;
+			TrainModel(db,
+			           Parse(std::string("TRAIN MODEL m PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS "
+			                             "OPTIONS (arch = '") +
+			                 arch + "', epochs = 5, trees = 5)"),
+			           m);
+			const Statement ps = Parse("PREDICT EXISTS(events) FOR users USING MODEL m");
+			const std::vector<Prediction> whole = RunPredict(db, m, ps, CancelCheck(), nullptr, 0);
+			size_t largest = 0;
+			StatementHooks hooks {[]() {}, [&](size_t bytes, const char *what, bool) {
+				                      if (std::string(what) == "feature matrix") {
+					                      largest = std::max(largest, bytes);
+				                      }
+			                      }};
+			std::vector<Prediction> sliced;
+			{
+				ScopedHooks scoped(hooks);
+				sliced = RunPredict(db, m, ps, CancelCheck(), nullptr, 700);
+			}
+			const std::vector<Prediction> single = RunPredict(db, m, ps, CancelCheck(), nullptr, 1);
+			size_t differ = whole.size() == sliced.size() && whole.size() == single.size() ? 0 : whole.size() + 1;
+			for (size_t i = 0; differ == 0 && i < whole.size(); i++) {
+				if (whole[i].entity_row != sliced[i].entity_row || !SameBits(whole[i].value, sliced[i].value) ||
+				    !SameBits(whole[i].value, single[i].value)) {
+					differ++;
+				}
+			}
+			const bool alone = m.learner->ScoresRowsAlone();
+			const size_t whole_bytes = db.At("users").nrows * ((size_t)m.features.width * sizeof(float) + sizeof(Example));
+			printf("   %s: %zu predictions, %zu differ, largest matrix %zu bytes of %zu for all rows\n", arch,
+			       whole.size(), differ, largest, whole_bytes);
+			if (whole.empty() || differ != 0 || (alone && largest * 4 > whole_bytes) || (!alone && largest != whole_bytes)) {
+				printf("   FAIL: sliced PREDICT must give the same bits and hold one slice at a time\n");
+				fails++;
+			}
+		}
+	}
+
 	printf("\n%s\n", fails ? "FAILURES" : "all model tests passed");
 	return fails ? 1 : 0;
 }

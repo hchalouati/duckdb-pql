@@ -121,6 +121,9 @@ struct Learner {
 	virtual void EntityInputs(const FeatureSpec &features, std::vector<std::string> &numeric,
 	                          const std::vector<FeatureSpec::CatCol> *&cats) const = 0;
 	virtual size_t ParamBytes() const = 0;
+	virtual bool ScoresRowsAlone() const {
+		return true;
+	}
 };
 
 // The validation metric an epoch earns: AUROC, or -MAE so that higher is better.

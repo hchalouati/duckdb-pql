@@ -1645,6 +1645,9 @@ struct SageLearner : Learner {
 	// whatever the model was trained with: a two-hop model's edge widths are C+1
 	// (child embeddings), so the one-hop prefix sums, whose stride is the child's
 	// raw width, were read past their end and the predictions were garbage.
+	bool ScoresRowsAlone() const override {
+		return false;
+	}
 	void Score(const ScoreContext &ctx, const std::vector<size_t> &rows, std::vector<double> &out) const override {
 		const Database &db = ctx.db;
 		const Frame &entity = ctx.entity;
