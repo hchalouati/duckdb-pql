@@ -24,7 +24,7 @@ test_cpp: | $(CPP_TEST_DIR)
 	done
 
 test_cpp_sanitize: | $(CPP_TEST_DIR)
-	@set -e; for t in fuzz degenerate links optimize assign; do \
+	@set -e; for t in fuzz degenerate links optimize assign serialize; do \
 		echo "== test_$$t (asan+ubsan)"; \
 		$(CXX) -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I core/include \
 			-o $(CPP_TEST_DIR)/san_$$t test/cpp/test_$$t.cpp; \

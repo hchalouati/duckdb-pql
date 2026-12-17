@@ -1,6 +1,7 @@
 #include "pql/pql.hpp"
 #include "pql/serialize.hpp"
 #include <cstdio>
+#include <cstring>
 #include <random>
 using namespace pql;
 static const double DAY = 86400.0 * 1e6;
@@ -248,6 +249,73 @@ int main() {
 			fails++;
 		} else {
 			printf("   4 of 4 refused\n");
+		}
+	}
+	printf("== artifacts whose learner does not fit its features are refused\n");
+	{
+		Database db = MakeDb(3, 120);
+		auto refused = [](Model &m) {
+			try {
+				DeserializeModel(SerializeModel(m));
+			} catch (const std::exception &) {
+				return true;
+			}
+			return false;
+		};
+		Model mlp;
+		TrainModel(db, Parse("TRAIN MODEL c PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS OPTIONS (epochs = 2)"), mlp);
+		static_cast<MlpLearner &>(*mlp.learner).hidden = 2000;
+		Model loop, wide;
+		const char *gbdt = "TRAIN MODEL g PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS OPTIONS (arch = 'gbdt', trees = 5)";
+		TrainModel(db, Parse(gbdt), loop);
+		TrainModel(db, Parse(gbdt), wide);
+		auto &ln = static_cast<GbdtLearner &>(*loop.learner).nodes;
+		auto &wn = static_cast<GbdtLearner &>(*wide.learner).nodes;
+		ln[0].left = 0;
+		wn[0].feature = wide.features.width;
+		const bool ok = ln[0].feature >= 0 && wn[0].feature >= 0 && refused(mlp) && refused(loop) && refused(wide);
+		if (!ok) {
+			printf("   FAIL: an oversized network, a cyclic tree or a split on a missing feature was accepted\n");
+			fails++;
+		} else {
+			printf("   3 of 3 refused\n");
+		}
+	}
+	printf("== damaged artifacts never break a prediction\n");
+	{
+		Database db = MakeDb(3, 120);
+		const Statement ps = Parse("PREDICT COUNT(events) FOR users USING MODEL c");
+		const int32_t edges[] = {-1, 0, 1, 2, 7, 64, 1000, 1 << 20, 0x7fffffff, (int32_t)0x80000000};
+		for (const char *opts : {"arch = 'mlp', epochs = 2", "arch = 'gbdt', trees = 3", "arch = 'sage', epochs = 2",
+		                         "arch = 'sage', layers = 2, epochs = 2"}) {
+			Model m;
+			m.name = "c";
+			TrainModel(db, Parse(std::string("TRAIN MODEL c PREDICT COUNT(events) FOR users AT ts HORIZON 30 DAYS "
+			                                 "OPTIONS (text = 0, ") + opts + ")"), m);
+			const std::string bytes = SerializeModel(m);
+			std::mt19937 rng(7);
+			int accepted = 0;
+			for (int it = 0; it < 300; it++) {
+				std::string b = bytes;
+				const size_t pos = 8 + rng() % (b.size() - 12);
+				if (rng() % 2) {
+					b[pos] = (char)(rng() & 0xff);
+				} else {
+					std::memcpy(&b[pos], &edges[rng() % 10], 4);
+				}
+				Model back;
+				try {
+					back = DeserializeModel(b);
+				} catch (const std::exception &) {
+					continue;
+				}
+				accepted++;
+				try {
+					RunPredict(db, back, ps);
+				} catch (const std::exception &) {
+				}
+			}
+			printf("   %s: 300 damaged, %d loaded, none crashed\n", opts, accepted);
 		}
 	}
 	printf(fails ? "%d failed\n" : "all serialize tests passed\n", fails);
