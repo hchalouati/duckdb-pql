@@ -1083,6 +1083,9 @@ inline int ResolveAnchorColumn(const Frame &entity, const Statement &stmt) {
 		if (i < 0) {
 			throw std::runtime_error("pql: AT column '" + stmt.anchor.name + "' not found on '" + entity.name + "'");
 		}
+		if (!entity.columns[(size_t)i].IsNumeric()) {
+			throw std::runtime_error("pql: AT column '" + stmt.anchor.name + "' must hold dates, timestamps or numbers");
+		}
 		return i;
 	}
 	return Database::GuessTimeColumn(entity);

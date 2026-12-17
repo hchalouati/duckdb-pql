@@ -346,12 +346,24 @@ int main() {
 			m.name = "c";
 			TrainModel(base, Parse(std::string("TRAIN MODEL c PREDICT COUNT(events) FOR users AT ts HORIZON 30 DAYS "
 			                                   "OPTIONS (text = 0, ") + opts + ")"), m);
-			const std::vector<std::pair<const char *, const char *>> columns = {{"users", "tenure"}, {"events", "amount"}};
+			const std::vector<std::pair<const char *, const char *>> columns = {
+			    {"users", "tenure"}, {"events", "amount"}, {"users", "ts"}};
 			for (const auto &tc : columns) {
 				Database db = base;
 				as_text(db, tc.first, tc.second);
 				cases++;
 				refusals += refused(db, m, ps);
+			}
+		}
+		{
+			Database db = base;
+			as_text(db, "users", "ts");
+			Model m;
+			cases++;
+			try {
+				TrainModel(db, Parse("TRAIN MODEL t PREDICT COUNT(events) FOR users AT ts HORIZON 30 DAYS OPTIONS (epochs = 2)"), m);
+			} catch (const std::exception &) {
+				refusals++;
 			}
 		}
 		Model g;
