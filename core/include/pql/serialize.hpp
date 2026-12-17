@@ -347,7 +347,7 @@ inline void WriteFeatures(ArtifactWriter &w, const FeatureSpec &f) {
 
 inline FeatureSpec ReadFeatures(ArtifactReader &r) {
 	FeatureSpec f;
-	f.self_cols.resize(r.Count(1));
+	f.self_cols.resize(r.Count(28));
 	for (auto &sc : f.self_cols) {
 		sc.index = r.I32();
 		sc.name = r.Str();
@@ -358,7 +358,7 @@ inline FeatureSpec ReadFeatures(ArtifactReader &r) {
 	for (size_t i = 0; i < ncat; i++) {
 		f.cat_cols.push_back(ReadCat(r));
 	}
-	f.link_aggs.resize(r.Count(1));
+	f.link_aggs.resize(r.Count(69));
 	for (auto &la : f.link_aggs) {
 		la.link = r.I32();
 		la.child_table = r.Str();
@@ -377,7 +377,7 @@ inline FeatureSpec ReadFeatures(ArtifactReader &r) {
 	f.anchor_cycles = r.Bool();
 	f.child_stats = r.Bool();
 	f.label_entity = r.Str();
-	f.label_hists.resize(r.Count(1));
+	f.label_hists.resize(r.Count(49));
 	for (auto &h : f.label_hists) {
 		h.key = r.Str();
 		h.label = r.Str();
@@ -387,7 +387,7 @@ inline FeatureSpec ReadFeatures(ArtifactReader &r) {
 		h.mu = r.F64();
 		h.sd = r.F64();
 	}
-	f.text_cols.resize(r.Count(1));
+	f.text_cols.resize(r.Count(64));
 	for (auto &tc : f.text_cols) {
 		tc.name = r.Str();
 		tc.via_table = r.Str();
@@ -437,8 +437,6 @@ inline std::unique_ptr<Learner> ReadGbdt(ArtifactReader &r, int32_t width) {
 		if (root < 0 || root >= n) {
 			throw std::runtime_error("pql: the stored model has a tree outside its node table");
 		}
-	}
-	for (const auto &nd : m->nodes) {
 	}
 	for (int32_t i = 0; i < n; i++) {
 		const auto &nd = m->nodes[(size_t)i];
@@ -548,7 +546,7 @@ inline void WriteSage(ArtifactWriter &w, const SageLearner &s) {
 inline std::unique_ptr<Learner> ReadSage(ArtifactReader &r) {
 	std::unique_ptr<SageLearner> s(new SageLearner());
 	s->layers = r.I32();
-	s->spec.nodes.resize(r.Count(1));
+	s->spec.nodes.resize(r.Count(56));
 	for (auto &n : s->spec.nodes) {
 		n.table = r.I32();
 		n.table_name = r.Str();
@@ -562,7 +560,7 @@ inline std::unique_ptr<Learner> ReadSage(ArtifactReader &r) {
 		}
 		n.dim = r.I32();
 	}
-	s->spec.edges.resize(r.Count(1));
+	s->spec.edges.resize(r.Count(36));
 	for (auto &e : s->spec.edges) {
 		e.link = r.I32();
 		e.src_node = r.I32();
@@ -577,7 +575,7 @@ inline std::unique_ptr<Learner> ReadSage(ArtifactReader &r) {
 	p.self_dim = r.I32();
 	p.src_dim = r.Ints();
 	p.w_self = r.Floats();
-	p.w_neigh.resize(r.Count(1));
+	p.w_neigh.resize(r.Count(8));
 	for (auto &x : p.w_neigh) {
 		x = r.Floats();
 	}
@@ -587,25 +585,25 @@ inline std::unique_ptr<Learner> ReadSage(ArtifactReader &r) {
 	SageChildParams &c = s->child;
 	c.channels = r.I32();
 	c.self_dim = r.Ints();
-	c.w_self.resize(r.Count(1));
+	c.w_self.resize(r.Count(8));
 	for (auto &x : c.w_self) {
 		x = r.Floats();
 	}
-	c.bias.resize(r.Count(1));
+	c.bias.resize(r.Count(8));
 	for (auto &x : c.bias) {
 		x = r.Floats();
 	}
-	c.gc_link.resize(r.Count(1));
+	c.gc_link.resize(r.Count(8));
 	for (auto &x : c.gc_link) {
 		x = r.Ints();
 	}
-	c.gc_dim.resize(r.Count(1));
+	c.gc_dim.resize(r.Count(8));
 	for (auto &x : c.gc_dim) {
 		x = r.Ints();
 	}
-	c.w_gc.resize(r.Count(1));
+	c.w_gc.resize(r.Count(8));
 	for (auto &per_edge : c.w_gc) {
-		per_edge.resize(r.Count(1));
+		per_edge.resize(r.Count(8));
 		for (auto &x : per_edge) {
 			x = r.Floats();
 		}

@@ -205,6 +205,10 @@ struct FeatureSpec {
 				                         "present on '" +
 				                         entity.name + "' any more");
 			}
+			if (!entity.columns[(size_t)i].IsNumeric()) {
+				throw std::runtime_error("pql: column '" + sc.name +
+				                         "' was numeric when this model was trained and is not any more");
+			}
 			sc.index = i;
 		}
 		for (auto &cc : cat_cols) {
@@ -259,6 +263,10 @@ struct FeatureSpec {
 					throw std::runtime_error("pql: column '" + la.child_table + "." + la.mean_names[m] +
 					                         "' used by this model is missing");
 				}
+				if (!child.columns[(size_t)c].IsNumeric()) {
+					throw std::runtime_error("pql: column '" + la.child_table + "." + la.mean_names[m] +
+					                         "' was numeric when this model was trained and is not any more");
+				}
 				la.mean_cols[m] = c;
 			}
 		}
@@ -266,7 +274,8 @@ struct FeatureSpec {
 			h.key_col = entity.Find(h.key);
 			h.label_col = entity.Find(h.label);
 			h.anchor_col = entity.Find(h.anchor);
-			if (h.key_col < 0 || h.label_col < 0 || h.anchor_col < 0) {
+			if (h.key_col < 0 || h.label_col < 0 || h.anchor_col < 0 ||
+			    !entity.columns[(size_t)h.label_col].IsNumeric() || !entity.columns[(size_t)h.anchor_col].IsNumeric()) {
 				throw std::runtime_error("pql: columns '" + h.key + "', '" + h.label + "' and '" + h.anchor +
 				                         "' of '" + entity.name + "' are needed for this model's past labels");
 			}

@@ -10,8 +10,11 @@ static Column MakeCol(const char *name, ColType t, size_t n) {
 	Column c;
 	c.name = name;
 	c.type = t;
-	c.num.assign(n, 0.0);
-	c.code.assign(n, 0u);
+	if (t == ColType::CATEGORY) {
+		c.code.assign(n, 0u);
+	} else {
+		c.num.assign(n, 0.0);
+	}
 	c.valid.assign(n, 1);
 	return c;
 }
@@ -316,6 +319,54 @@ int main() {
 				}
 			}
 			printf("   %s: 300 damaged, %d loaded, none crashed\n", opts, accepted);
+		}
+	}
+	printf("== a numeric column that became text, or a graph model asked for another table, is refused\n");
+	{
+		auto as_text = [](Database &db, const char *table, const char *col) {
+			Frame &f = db.tables[(size_t)db.Find(table)];
+			Column &c = f.columns[(size_t)f.Find(col)];
+			c.type = ColType::CATEGORY;
+			c.num.clear();
+			c.code.assign(f.nrows, c.dict.Intern("x"));
+		};
+		auto refused = [](const Database &db, const Model &m, const char *predict) {
+			try {
+				RunPredict(db, m, Parse(predict));
+			} catch (const std::exception &) {
+				return true;
+			}
+			return false;
+		};
+		const Database base = MakeDb(3, 120);
+		const char *ps = "PREDICT COUNT(events) FOR users USING MODEL c";
+		int refusals = 0, cases = 0;
+		for (const char *opts : {"arch = 'mlp', epochs = 2", "arch = 'sage', epochs = 2"}) {
+			Model m;
+			m.name = "c";
+			TrainModel(base, Parse(std::string("TRAIN MODEL c PREDICT COUNT(events) FOR users AT ts HORIZON 30 DAYS "
+			                                   "OPTIONS (text = 0, ") + opts + ")"), m);
+			const std::vector<std::pair<const char *, const char *>> columns = {{"users", "tenure"}, {"events", "amount"}};
+			for (const auto &tc : columns) {
+				Database db = base;
+				as_text(db, tc.first, tc.second);
+				cases++;
+				refusals += refused(db, m, ps);
+			}
+		}
+		Model g;
+		g.name = "c";
+		TrainModel(base, Parse("TRAIN MODEL c PREDICT COUNT(events) FOR users AT ts HORIZON 30 DAYS "
+		                       "OPTIONS (text = 0, arch = 'sage', epochs = 2)"), g);
+		auto &sg = static_cast<SageLearner &>(*g.learner);
+		sg.spec.nodes[(size_t)sg.spec.entity_node].table_name = "events";
+		cases++;
+		refusals += refused(base, g, ps);
+		if (refusals != cases) {
+			printf("   FAIL: %d of %d refused\n", refusals, cases);
+			fails++;
+		} else {
+			printf("   %d of %d refused\n", refusals, cases);
 		}
 	}
 	printf(fails ? "%d failed\n" : "all serialize tests passed\n", fails);

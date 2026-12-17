@@ -463,6 +463,10 @@ inline SageSpec BuildSageSpec(const Database &db, const Frame &entity, const Sta
 // can use, so column three of `orders` at TRAIN need not be column three at
 // PREDICT. Names are what survive, so names are what this resolves from.
 inline void RebindSageSpec(const Database &db, const Frame &entity, SageSpec &spec) {
+	if (ToUpper(spec.nodes[(size_t)spec.entity_node].table_name) != ToUpper(entity.name)) {
+		throw std::runtime_error("pql: this model was trained for '" + spec.nodes[(size_t)spec.entity_node].table_name +
+		                         "', not '" + entity.name + "'");
+	}
 	for (auto &nt : spec.nodes) {
 		const int t = db.Find(nt.table_name);
 		if (t < 0) {
@@ -475,6 +479,10 @@ inline void RebindSageSpec(const Database &db, const Frame &entity, SageSpec &sp
 			if (i < 0) {
 				throw std::runtime_error("pql: column '" + nt.table_name + "." + nt.col_names[c] +
 				                         "' used by this model is missing");
+			}
+			if (!f.columns[(size_t)i].IsNumeric()) {
+				throw std::runtime_error("pql: column '" + nt.table_name + "." + nt.col_names[c] +
+				                         "' was numeric when this model was trained and is not any more");
 			}
 			nt.cols[c] = i;
 		}
