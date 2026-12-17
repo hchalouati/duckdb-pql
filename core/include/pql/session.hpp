@@ -1243,7 +1243,9 @@ public:
 
 	void Execute(const std::string &query, host::ResultSink &sink) {
 		const StatementHooks hooks {[this]() { h_.CheckInterrupt(); },
-		                            [this](size_t bytes, const char *what) { h_.WillAllocate(bytes, what); }};
+		                            [this](size_t bytes, const char *what, bool on_disk) {
+			                            h_.WillAllocate(bytes, what, on_disk);
+		                            }};
 		const ScopedHooks scoped(hooks);
 		Statement stmt = Prepare(query);
 		Dispatch(stmt, &sink);

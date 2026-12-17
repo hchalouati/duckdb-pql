@@ -33,7 +33,7 @@ using CancelCheck = std::function<void()>; // empty means never cancelled
 
 struct StatementHooks {
 	CancelCheck checkpoint;
-	std::function<void(size_t bytes, const char *what)> will_allocate;
+	std::function<void(size_t bytes, const char *what, bool on_disk)> will_allocate;
 };
 
 inline const StatementHooks *&CurrentHooks() {
@@ -48,10 +48,10 @@ inline void Checkpoint() {
 	}
 }
 
-inline void WillAllocate(size_t bytes, const char *what) {
+inline void WillAllocate(size_t bytes, const char *what, bool on_disk = false) {
 	const StatementHooks *h = CurrentHooks();
 	if (h && h->will_allocate) {
-		h->will_allocate(bytes, what);
+		h->will_allocate(bytes, what, on_disk);
 	}
 }
 

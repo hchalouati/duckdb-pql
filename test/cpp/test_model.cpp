@@ -854,7 +854,7 @@ int main() {
 		                "OPTIONS (arch = 'gbdt', trees = 5)");
 		size_t checkpoints = 0, matrix_bytes = 0;
 		StatementHooks hooks {[&]() { checkpoints++; },
-		                      [&](size_t bytes, const char *what) {
+		                      [&](size_t bytes, const char *what, bool) {
 			                      if (std::string(what) == "feature matrix") {
 				                      matrix_bytes = std::max(matrix_bytes, bytes);
 			                      }
@@ -872,7 +872,7 @@ int main() {
 			printf("   FAIL: expected checkpoints and a matrix of at least rows x width floats\n");
 			fails++;
 		}
-		StatementHooks refuse {[]() {}, [](size_t, const char *what) {
+		StatementHooks refuse {[]() {}, [](size_t, const char *what, bool) {
 			                       if (std::string(what) == "feature matrix") {
 				                       throw std::runtime_error("over budget");
 			                       }
@@ -886,6 +886,22 @@ int main() {
 			} catch (const std::runtime_error &) {
 				stopped = true;
 			}
+		}
+		size_t in_ram = 0, on_file = 0;
+		StatementHooks split {[]() {}, [&](size_t bytes, const char *what, bool on_disk) {
+			                      if (std::string(what) == "feature matrix") {
+				                      (on_disk ? on_file : in_ram) = bytes;
+			                      }
+		                      }};
+		{
+			ScopedHooks scoped(split);
+			Model m3;
+			TrainModel(db, st, m3, CancelCheck(), nullptr, MatrixSpill {"/tmp", 1});
+		}
+		printf("   spilled: %zu bytes announced in memory, %zu on file\n", in_ram, on_file);
+		if (on_file < rows * (size_t)rep.width * sizeof(float) || in_ram >= on_file) {
+			printf("   FAIL: a spilled matrix must be announced on file, not in memory\n");
+			fails++;
 		}
 		if (!stopped || CurrentHooks() != nullptr) {
 			printf("   FAIL: a refused allocation must stop training and the hooks must be uninstalled after\n");

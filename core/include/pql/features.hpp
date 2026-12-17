@@ -1754,7 +1754,12 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 	if (only_rows) {
 		at_most = (size_t)std::count(only_rows->begin(), only_rows->end(), (uint8_t)1);
 	}
-	WillAllocate(at_most * ((size_t)spec.width * sizeof(float) + sizeof(Example)), "feature matrix");
+	const size_t matrix_bytes = at_most * (size_t)spec.width * sizeof(float);
+	const bool to_file = spill.over_bytes > 0 && matrix_bytes > spill.over_bytes;
+	WillAllocate(at_most * sizeof(Example) + (to_file ? 0 : matrix_bytes), "feature matrix");
+	if (to_file) {
+		WillAllocate(matrix_bytes, "feature matrix", true);
+	}
 	ds.examples.reserve(at_most);
 	ds.x.Reserve(at_most * (size_t)spec.width);
 
