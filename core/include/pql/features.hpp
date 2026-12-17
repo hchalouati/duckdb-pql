@@ -5,6 +5,7 @@
 
 #include <functional>
 #include "pql/data.hpp"
+#include "pql/matrix.hpp"
 #include "pql/text.hpp"
 
 namespace pql {
@@ -976,13 +977,13 @@ struct Dataset {
 	// One flat buffer, reserved up front: a vector per example meant one heap
 	// allocation per entity and scattered rows. Here a row is a contiguous span
 	// and the whole set streams.
-	std::vector<float> x;
+	FloatBuffer x;
 	int width = 0;
 	size_t censored = 0;
 	size_t no_anchor = 0;
 
 	const float *Row(size_t i) const {
-		return &x[i * (size_t)width];
+		return x.Data() + i * (size_t)width;
 	}
 	size_t Count() const {
 		return examples.size();
@@ -1753,7 +1754,7 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 	}
 	WillAllocate(at_most * ((size_t)spec.width * sizeof(float) + sizeof(Example)), "feature matrix");
 	ds.examples.reserve(at_most);
-	ds.x.reserve(at_most * (size_t)spec.width);
+	ds.x.Reserve(at_most * (size_t)spec.width);
 
 	int target_link = -1, value_col = -1;
 	const bool forecast = IsForecast(stmt.target.kind);
@@ -1870,7 +1871,7 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 				}
 				BuildFeatures(db, entity, spec, cache, (uint32_t)r, gex.anchor, feat);
 				ds.examples.push_back(gex);
-				ds.x.insert(ds.x.end(), feat.begin(), feat.end());
+				ds.x.Append(feat.data(), feat.size());
 			}
 			continue;
 		}
@@ -1920,7 +1921,7 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 		}
 		BuildFeatures(db, entity, spec, cache, (uint32_t)r, ex.anchor, feat);
 		ds.examples.push_back(ex);
-		ds.x.insert(ds.x.end(), feat.begin(), feat.end());
+		ds.x.Append(feat.data(), feat.size());
 	}
 	ds.censored = censored;
 	ds.no_anchor = no_anchor;

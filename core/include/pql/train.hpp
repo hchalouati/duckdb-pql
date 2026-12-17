@@ -179,7 +179,7 @@ inline void FitTextCols(const Database &db, const Frame &entity, FeatureSpec &sp
 			ds.x[i * cols.size() + j] = ds.x[i * old_width + cols[j]];
 		}
 	}
-	ds.x.resize(nex * cols.size());
+	ds.x.Shrink(nex * cols.size());
 	ds.width = (int)cols.size();
 	std::vector<FeatureSpec::TextCol> kept;
 	for (size_t t = 0; t < spec.text_cols.size(); t++) {

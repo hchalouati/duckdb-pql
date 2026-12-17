@@ -1205,7 +1205,7 @@ private:
 			const AggCache cache = BuildAggCache(part, spec);
 			Dataset piece = CollectExamples(part, stmt_, spec, cache, anchor_col, true, &mask);
 			out.examples.insert(out.examples.end(), piece.examples.begin(), piece.examples.end());
-			out.x.insert(out.x.end(), piece.x.begin(), piece.x.end());
+			out.x.Append(piece.x.Data(), piece.x.Size());
 			out.censored += piece.censored;
 			out.no_anchor += piece.no_anchor;
 		}
