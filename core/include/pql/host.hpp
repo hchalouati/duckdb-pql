@@ -84,6 +84,8 @@ struct Host {
 	virtual int Threads() {
 		return 0;
 	}
+	virtual void WillAllocate(size_t, const char *) {
+	}
 	virtual bool ParseTimestamp(const std::string &text, double &unix_micros) = 0;
 };
 

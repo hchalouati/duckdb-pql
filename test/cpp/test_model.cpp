@@ -847,6 +847,52 @@ int main() {
 		}
 	}
 
+	{
+		printf("== O. feature building announces its matrix and can be interrupted\n");
+		Database db = MakeDb(true, 7);
+		auto st = Parse("TRAIN MODEL m PREDICT EXISTS(events) FOR users AT ts HORIZON 30 DAYS "
+		                "OPTIONS (arch = 'gbdt', trees = 5)");
+		size_t checkpoints = 0, matrix_bytes = 0;
+		StatementHooks hooks {[&]() { checkpoints++; },
+		                      [&](size_t bytes, const char *what) {
+			                      if (std::string(what) == "feature matrix") {
+				                      matrix_bytes = std::max(matrix_bytes, bytes);
+			                      }
+		                      }};
+		Model m;
+		TrainReport rep;
+		{
+			ScopedHooks scoped(hooks);
+			rep = TrainModel(db, st, m);
+		}
+		const size_t rows = db.At("users").nrows;
+		printf("   %zu checkpoints, feature matrix announced as %zu bytes for %zu rows x %d features\n", checkpoints,
+		       matrix_bytes, rows, rep.width);
+		if (checkpoints == 0 || matrix_bytes < rows * (size_t)rep.width * sizeof(float)) {
+			printf("   FAIL: expected checkpoints and a matrix of at least rows x width floats\n");
+			fails++;
+		}
+		StatementHooks refuse {[]() {}, [](size_t, const char *what) {
+			                       if (std::string(what) == "feature matrix") {
+				                       throw std::runtime_error("over budget");
+			                       }
+		                       }};
+		bool stopped = false;
+		{
+			ScopedHooks scoped(refuse);
+			Model m2;
+			try {
+				TrainModel(db, st, m2);
+			} catch (const std::runtime_error &) {
+				stopped = true;
+			}
+		}
+		if (!stopped || CurrentHooks() != nullptr) {
+			printf("   FAIL: a refused allocation must stop training and the hooks must be uninstalled after\n");
+			fails++;
+		}
+	}
+
 	printf("\n%s\n", fails ? "FAILURES" : "all model tests passed");
 	return fails ? 1 : 0;
 }

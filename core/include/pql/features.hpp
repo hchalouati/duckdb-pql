@@ -596,6 +596,8 @@ inline AggCache BuildAggCache(const Database &db, const FeatureSpec &spec) {
 			total += lk.Count((uint32_t)p) + 1u; // +1 for the leading zero
 		}
 		lc.off[nparents] = total;
+		WillAllocate((size_t)total * (4 + 8 * la.mean_cols.size()), "child aggregates");
+		Checkpoint();
 		lc.pgap2.assign(total, 0.0f);
 		if (lk.dated) {
 			for (size_t p = 0; p < nparents; p++) {
@@ -630,6 +632,7 @@ inline AggCache BuildAggCache(const Database &db, const FeatureSpec &spec) {
 			const Column &vc = child.columns[(size_t)la.mean_cols[c]];
 			std::vector<float> &ps = lc.psum[c];
 			std::vector<uint32_t> &pc = lc.pcnt[c];
+			Checkpoint();
 			ps.assign(total, 0.0f);
 			pc.assign(total, 0u);
 			for (size_t p = 0; p < nparents; p++) {
@@ -1748,6 +1751,7 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 	if (only_rows) {
 		at_most = (size_t)std::count(only_rows->begin(), only_rows->end(), (uint8_t)1);
 	}
+	WillAllocate(at_most * ((size_t)spec.width * sizeof(float) + sizeof(Example)), "feature matrix");
 	ds.examples.reserve(at_most);
 	ds.x.reserve(at_most * (size_t)spec.width);
 
@@ -1839,6 +1843,9 @@ inline Dataset CollectExamples(const Database &db, const Statement &stmt, const 
 	size_t no_anchor = 0;
 	std::vector<float> feat;
 	for (size_t r = 0; r < entity.nrows; r++) {
+		if ((r & 4095) == 0) {
+			Checkpoint();
+		}
 		if (only_rows && (r >= only_rows->size() || !(*only_rows)[r])) {
 			continue;
 		}
